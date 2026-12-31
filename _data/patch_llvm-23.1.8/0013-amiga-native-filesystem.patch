@@ -1,0 +1,268 @@
+--- a/llvm/lib/Support/Path.cpp
++++ b/llvm/lib/Support/Path.cpp
+@@ -38,6 +38,21 @@
+   using llvm::sys::path::is_separator;
+   using llvm::sys::path::Style;
+ 
++  bool isAmigaStyle(Style S) {
++#ifdef __amigaos__
++    return S == Style::native;
++#else
++    return false;
++#endif
++  }
++
++  StringRef amigaRootName(StringRef Path) {
++    size_t End = Path.find_first_of(":/");
++    return End != StringRef::npos && Path[End] == ':'
++               ? Path.take_front(End + 1)
++               : StringRef();
++  }
++
+   inline bool prefer_forward_slash() {
+     static bool prefer = []() {
+       if (std::optional<std::string> Env =
+@@ -79,6 +94,10 @@
+     if (path.empty())
+       return path;
+ 
++    if (isAmigaStyle(style))
++      if (StringRef Root = amigaRootName(path); !Root.empty())
++        return Root;
++
+     if (is_style_windows(style)) {
+       // C:
+       if (path.size() >= 2 &&
+@@ -111,6 +130,10 @@
+ 
+     size_t pos = str.find_last_of(separators(style), str.size() - 1);
+ 
++    if (isAmigaStyle(style) && pos == StringRef::npos) {
++      StringRef Root = amigaRootName(str);
++      return Root.size() == str.size() ? 0 : Root.size();
++    }
+     if (is_style_windows(style)) {
+       if (pos == StringRef::npos)
+         pos = str.find_last_of(':', str.size() - 1);
+@@ -357,6 +380,8 @@
+ }
+ 
+ StringRef root_path(StringRef path, Style style) {
++  if (isAmigaStyle(style))
++    return amigaRootName(path);
+   const_iterator b = begin(path, style), pos = b, e = end(path);
+   if (b != e) {
+     bool has_net =
+@@ -382,6 +407,8 @@
+ }
+ 
+ StringRef root_name(StringRef path, Style style) {
++  if (isAmigaStyle(style))
++    return amigaRootName(path);
+   const_iterator b = begin(path, style), e = end(path);
+   if (b != e) {
+     bool has_net =
+@@ -399,6 +426,8 @@
+ }
+ 
+ StringRef root_directory(StringRef path, Style style) {
++  if (isAmigaStyle(style))
++    return amigaRootName(path).take_back(1);
+   const_iterator b = begin(path, style), pos = b, e = end(path);
+   if (b != e) {
+     bool has_net =
+@@ -440,6 +469,14 @@
+   if (!d.isTriviallyEmpty()) components.push_back(d.toStringRef(d_storage));
+ 
+   for (auto &component : components) {
++    if (isAmigaStyle(style)) {
++      if (component.empty())
++        continue;
++      if (!path.empty() && path.back() != ':' && path.back() != '/')
++        path.push_back('/');
++      path.append(component.begin(), component.end());
++      continue;
++    }
+     bool path_has_sep =
+         !path.empty() && is_separator(path[path.size() - 1], style);
+     if (path_has_sep) {
+@@ -689,6 +726,8 @@
+   SmallString<128> path_storage;
+   StringRef p = path.toStringRef(path_storage);
+ 
++  if (isAmigaStyle(style))
++    return !amigaRootName(p).empty();
+   bool rootDir = has_root_directory(p, style);
+   bool rootName = is_style_posix(style) || has_root_name(p, style);
+ 
+@@ -698,6 +737,9 @@
+ bool is_absolute_gnu(const Twine &path, Style style) {
+   SmallString<128> path_storage;
+   StringRef p = path.toStringRef(path_storage);
++
++  if (isAmigaStyle(style))
++    return !amigaRootName(p).empty();
+ 
+   // Handle '/' which is absolute for both Windows and POSIX systems.
+   // Handle '\\' on Windows.
+@@ -778,6 +820,9 @@
+ 
+ bool remove_dots(SmallVectorImpl<char> &the_path, bool remove_dot_dot,
+                  Style style) {
++  // AmigaDOS uses empty path components for parent traversal.
++  if (isAmigaStyle(style))
++    return false;
+   style = real_style(style);
+   StringRef remaining(the_path.data(), the_path.size());
+   bool needs_change = false;
+--- a/llvm/lib/Support/Unix/Memory.inc
++++ b/llvm/lib/Support/Unix/Memory.inc
+@@ -36,6 +36,7 @@
+ extern "C" void __clear_cache(void *, void *);
+ #endif
+ 
++#if !defined(__amigaos__) || defined(HAVE_SYS_MMAN_H)
+ static int getPosixProtectionFlags(unsigned Flags) {
+   switch (Flags & llvm::sys::Memory::MF_RWE_MASK) {
+   case llvm::sys::Memory::MF_READ:
+@@ -67,6 +68,8 @@
+   return PROT_NONE;
+ }
+ 
++#endif
++
+ namespace llvm {
+ namespace sys {
+ 
+@@ -77,6 +80,21 @@
+   if (NumBytes == 0)
+     return MemoryBlock();
+ 
++#if defined(__amigaos__) && !defined(HAVE_SYS_MMAN_H)
++  if ((PFlags & MF_RWE_MASK) != (MF_READ | MF_WRITE)) {
++    EC = std::make_error_code(std::errc::operation_not_supported);
++    return MemoryBlock();
++  }
++  MemoryBlock Result;
++  Result.Address = std::malloc(NumBytes);
++  if (!Result.Address) {
++    EC = std::make_error_code(std::errc::not_enough_memory);
++    return MemoryBlock();
++  }
++  Result.AllocatedSize = NumBytes;
++  Result.Flags = PFlags;
++  return Result;
++#else
+   // On platforms that have it, we can use MAP_ANON to get a memory-mapped
+   // page without file backing, but we need a fallback of opening /dev/zero
+   // for strictly POSIX platforms instead.
+@@ -146,14 +164,19 @@
+   }
+ 
+   return Result;
++#endif
+ }
+ 
+ std::error_code Memory::releaseMappedMemory(MemoryBlock &M) {
+   if (M.Address == nullptr || M.AllocatedSize == 0)
+     return std::error_code();
+ 
++#if defined(__amigaos__) && !defined(HAVE_SYS_MMAN_H)
++  std::free(M.Address);
++#else
+   if (0 != ::munmap(M.Address, M.AllocatedSize))
+     return errnoAsErrorCode();
++#endif
+ 
+   M.Address = nullptr;
+   M.AllocatedSize = 0;
+--- a/llvm/lib/Support/Unix/Path.inc
++++ b/llvm/lib/Support/Unix/Path.inc
+@@ -31,7 +31,12 @@
+ #endif
+ 
+ #include <dirent.h>
++#if __has_include(<pwd.h>)
+ #include <pwd.h>
++#endif
++#ifdef __AMIGAOS4__
++#include <proto/dos.h>
++#endif
+ 
+ #ifdef __APPLE__
+ #include <copyfile.h>
+@@ -194,7 +199,23 @@
+ std::string getMainExecutable(const char *argv0, void *MainAddr) {
+   auto BypassSandbox = sandbox::scopedDisable();
+ 
+-#if defined(__APPLE__)
++#if defined(__AMIGAOS4__)
++  char Program[PATH_MAX];
++  if (!IDOS->GetCliProgramName(Program, sizeof(Program)))
++    return argv0 ? argv0 : "";
++  if (sys::path::is_absolute(Program))
++    return Program;
++  char Directory[PATH_MAX];
++  BPTR Lock = IDOS->GetProgramDir();
++  if (Lock && IDOS->NameFromLock(Lock, Directory, sizeof(Directory))) {
++    SmallString<128> Result(Directory);
++    sys::path::append(Result, sys::path::filename(Program));
++    return Result.str().str();
++  }
++  return Program;
++#elif defined(__amigaos__)
++  return argv0 ? argv0 : "";
++#elif defined(__APPLE__)
+   // On OS X the executable path is saved to the stack by dyld. Reading it
+   // from there is much faster than calling dladdr, especially for large
+   // binaries with symbols.
+@@ -863,7 +884,9 @@
+ std::error_code mapped_file_region::init(int FD, uint64_t Offset, mapmode Mode,
+                                          const char *Name) {
+   assert(Size != 0);
+-
++#if defined(__amigaos__) && !defined(HAVE_SYS_MMAN_H)
++  return make_error_code(errc::operation_not_supported);
++#else
+   int flags = (Mode == readwrite) ? MAP_SHARED : MAP_PRIVATE;
+   int prot = (Mode == readonly) ? PROT_READ : (PROT_READ | PROT_WRITE);
+ #if defined(MAP_NORESERVE)
+@@ -893,6 +916,7 @@
+   if (Mapping == MAP_FAILED)
+     return errnoAsErrorCode();
+   return std::error_code();
++#endif
+ }
+ 
+ mapped_file_region::mapped_file_region(int fd, mapmode mode, size_t length,
+@@ -908,14 +932,20 @@
+ }
+ 
+ void mapped_file_region::unmapImpl() {
++#if !defined(__amigaos__) || defined(HAVE_SYS_MMAN_H)
+   if (Mapping)
+     ::munmap(Mapping, Size);
++#endif
+ }
+ 
+ std::error_code mapped_file_region::sync() const {
++#if defined(__amigaos__) && !defined(HAVE_SYS_MMAN_H)
++  return make_error_code(errc::operation_not_supported);
++#else
+   if (int Res = sys::RetryAfterSignal(-1, ::msync, Mapping, Size, MS_SYNC))
+     return std::error_code(Res, std::generic_category());
+   return std::error_code();
++#endif
+ }
+ 
+ void mapped_file_region::dontNeedImpl() {
+@@ -1594,6 +1624,9 @@
+ }
+ 
+ static const char *getDefaultTempDir(bool ErasedOnReboot) {
++#ifdef __amigaos__
++  return "T:";
++#endif
+ #ifdef P_tmpdir
+   if ((bool)P_tmpdir)
+     return P_tmpdir;

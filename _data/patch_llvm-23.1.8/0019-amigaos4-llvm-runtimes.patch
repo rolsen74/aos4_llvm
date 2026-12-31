@@ -1,0 +1,189 @@
+--- a/clang/lib/Driver/ToolChain.cpp
++++ b/clang/lib/Driver/ToolChain.cpp
+@@ -862,6 +862,8 @@
+     return "openbsd";
+   case llvm::Triple::Solaris:
+     return "sunos";
++  case llvm::Triple::AmigaOS4:
++    return "amigaos";
+   case llvm::Triple::AIX:
+     return "aix";
+   case llvm::Triple::Serenity:
+--- a/clang/lib/Driver/ToolChains/AmigaOS4.cpp
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.cpp
+@@ -69,7 +69,8 @@
+     const bool Shared = Args.hasArg(options::OPT_shared);
+     const bool Dynamic = Args.hasFlag(options::OPT_dynamic, options::OPT_static,
+                                       false);
+-    const bool Threaded = Args.hasArg(options::OPT_pthread);
++    const bool Fortran = TC.getDriver().IsFlangMode();
++    const bool Threaded = Args.hasArg(options::OPT_pthread) || Fortran;
+     const bool LinkCXX = TC.ShouldLinkCXXStdlib(Args);
+     const bool SharedCXX = LinkCXX && (Shared || Dynamic) &&
+                            !Args.hasArg(options::OPT_static_libstdcxx);
+@@ -144,12 +145,19 @@
+     AddLinkerInputs(TC, Inputs, Args, CmdArgs, JA);
+     if (!Relocatable && !NoStdLib && !Args.hasArg(options::OPT_nodefaultlibs)) {
+       CmdArgs.push_back("--start-group");
++      if (Fortran) {
++        TC.addFortranRuntimeLibraryPath(Args, CmdArgs);
++        TC.addFlangRTLibPath(Args, CmdArgs);
++        CmdArgs.push_back("-lm");
++      }
+       if (LinkCXX) {
+         CmdArgs.push_back("-l:clang-dso-dtors.o");
+         const bool StaticCXX = (Shared || Dynamic) && !SharedCXX;
+         if (StaticCXX)
+           CmdArgs.push_back("-Bstatic");
+         TC.AddCXXStdlibLibArgs(Args, CmdArgs);
++        if (TC.GetCXXStdlibType(Args) == ToolChain::CST_Libcxx)
++          CmdArgs.push_back("-lc++abi");
+         if (StaticCXX)
+           CmdArgs.push_back("-Bdynamic");
+         CmdArgs.push_back("-lm");
+@@ -157,13 +165,23 @@
+         CmdArgs.push_back(Threaded ? "-lgthr-amigaos-native"
+                                    : "-lgthr-amigaos-single");
+       }
++      if (TC.GetRuntimeLibType(Args) == ToolChain::RLT_CompilerRT)
++        CmdArgs.push_back(TC.getCompilerRTArgString(Args, "builtins"));
++      // SDK startup and clib4 objects also use GCC's out-of-line PowerPC
++      // register save and restore routines, which compiler-rt omits.
+       if ((Shared || Dynamic) &&
+           (!LinkCXX || Args.hasArg(options::OPT_static_libgcc)))
+         CmdArgs.push_back("-l:libgcc.a");
+       else
+         CmdArgs.push_back("-lgcc");
+-      if ((!Shared && !Dynamic) || !LinkCXX ||
+-          Args.hasArg(options::OPT_static_libgcc))
++      const auto Unwind = Args.hasArg(options::OPT_unwindlib_EQ)
++                              ? TC.GetUnwindLibType(Args)
++                              : ToolChain::UNW_Libgcc;
++      if (Unwind == ToolChain::UNW_CompilerRT)
++        CmdArgs.push_back("-lunwind");
++      else if (Unwind == ToolChain::UNW_Libgcc &&
++               ((!Shared && !Dynamic) || !LinkCXX ||
++                Args.hasArg(options::OPT_static_libgcc)))
+         CmdArgs.push_back("-lgcc_eh");
+       if (Threaded)
+         CmdArgs.push_back("-lpthread");
+--- /dev/null
++++ b/clang/test/Driver/amigaos4-llvm-runtimes.cpp
+@@ -0,0 +1,10 @@
++// RUN: %clangxx --target=powerpc-unknown-amigaos4 -stdlib=libc++ -rtlib=compiler-rt -unwindlib=libunwind -fuse-ld=lld -### %s 2>&1 | FileCheck %s
++// RUN: %clangxx --target=powerpc-unknown-amigaos4 -fuse-ld=lld -### %s 2>&1 | FileCheck %s --check-prefix=GCC
++
++// CHECK: "-lc++" "-lc++abi"
++// CHECK-SAME: libclang_rt.builtins{{(-powerpc)?}}.a
++// CHECK-SAME: "-lgcc" "-lunwind"
++// CHECK-NOT: "-lgcc_eh"
++
++// GCC: "-lstdc++"
++// GCC-SAME: "-lgcc" "-lgcc_eh"
+--- a/compiler-rt/lib/builtins/enable_execute_stack.c
++++ b/compiler-rt/lib/builtins/enable_execute_stack.c
+@@ -7,6 +7,11 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "int_lib.h"
++
++#if defined(__amigaos4__)
++// AmigaOS 4 stacks are already executable. Match the SDK's libgcc entry point.
++COMPILER_RT_ABI void __enable_execute_stack(void *addr) { (void)addr; }
++#else
+ 
+ #ifndef _WIN32
+ #include <sys/mman.h>
+@@ -65,3 +70,4 @@
+   (void)mprotect((void *)startPage, length, PROT_READ | PROT_WRITE | PROT_EXEC);
+ #endif
+ }
++#endif // __amigaos4__
+--- a/libcxx/src/chrono.cpp
++++ b/libcxx/src/chrono.cpp
+@@ -37,7 +37,7 @@
+ // OpenBSD and GPU do not have a fully conformant suite of POSIX timers, but
+ // it does have clock_gettime and CLOCK_MONOTONIC which is all we need.
+ #if defined(__APPLE__) || defined(__gnu_hurd__) || defined(__OpenBSD__) || defined(__AMDGPU__) ||                      \
+-    defined(__NVPTX__) || (defined(_POSIX_TIMERS) && _POSIX_TIMERS > 0)
++    defined(__NVPTX__) || defined(__amigaos4__) || (defined(_POSIX_TIMERS) && _POSIX_TIMERS > 0)
+ #  define _LIBCPP_HAS_CLOCK_GETTIME
+ #endif
+ 
+--- a/libcxx/src/system_error.cpp
++++ b/libcxx/src/system_error.cpp
+@@ -18,6 +18,7 @@
+ #include <string.h>
+ #include <string>
+ #include <system_error>
++#include <utility>
+ 
+ #include "include/config_elast.h"
+ 
+@@ -188,6 +189,7 @@
+   // FIXME maybe? 'strerror_buff_size' is likely to exceed the
+   // maximum error size so ERANGE shouldn't be returned.
+   std::abort();
++  std::__libcpp_unreachable();
+ }
+ 
+ // This function handles both GNU and POSIX variants, dispatching to
+--- a/libcxx/src/include/config_elast.h
++++ b/libcxx/src/include/config_elast.h
+@@ -35,6 +35,8 @@
+ // No _LIBCPP_ELAST needed on Emscripten
+ #elif defined(__linux__) || _LIBCPP_HAS_MUSL_LIBC
+ #  define _LIBCPP_ELAST 4095
++#elif defined(__amigaos4__)
++// clib4 strerror_r handles out-of-range values.
+ #elif defined(__APPLE__)
+ // No _LIBCPP_ELAST needed on Apple
+ #elif defined(__MVS__)
+--- a/libunwind/src/Unwind-sjlj.c
++++ b/libunwind/src/Unwind-sjlj.c
+@@ -117,6 +117,27 @@
+   __Unwind_SjLj_SetTopOfFunctionStack(fc->prev);
+ }
+ 
++
++__attribute__((noreturn)) static void
++resumeFunctionContext(_Unwind_FunctionContext_t c) {
++#if defined(__amigaos4__) && defined(__powerpc__)
++  // The AmigaOS 4 exception ABI stores the stack backchain in slot 2 and
++  // the stack pointer in slot 3. Generic LLVM PowerPC longjmp uses slot 2
++  // for the stack pointer instead.
++  __asm__ volatile("stw %0, 0(%1)\n\t"
++                   "mr 1, %1\n\t"
++                   "mr 31, %2\n\t"
++                   "mtctr %3\n\t"
++                   "bctr"
++                   :
++                   : "r"(c->jbuf[2]), "b"(c->jbuf[3]), "r"(c->jbuf[0]),
++                     "r"(c->jbuf[1])
++                   : "r31", "ctr", "memory");
++  __builtin_unreachable();
++#else
++  __builtin_longjmp(c->jbuf, 1);
++#endif
++}
+ 
+ static _Unwind_Reason_Code
+ unwind_phase1(struct _Unwind_Exception *exception_object) {
+@@ -228,7 +249,7 @@
+         // personality routine says to transfer control to landing pad
+         // we may get control back if landing pad calls _Unwind_Resume()
+         __Unwind_SjLj_SetTopOfFunctionStack(c);
+-        __builtin_longjmp(c->jbuf, 1);
++        resumeFunctionContext(c);
+         // __unw_resume() only returns if there was an error
+         return _URC_FATAL_PHASE2_ERROR;
+       default:
+@@ -301,7 +322,7 @@
+                                    (void *)exception_object);
+         // we may get control back if landing pad calls _Unwind_Resume()
+         __Unwind_SjLj_SetTopOfFunctionStack(c);
+-        __builtin_longjmp(c->jbuf, 1);
++        resumeFunctionContext(c);
+         break;
+       default:
+         // something went wrong

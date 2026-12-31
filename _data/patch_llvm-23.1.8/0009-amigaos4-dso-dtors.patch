@@ -1,0 +1,33 @@
+--- a/clang/lib/CodeGen/CGDeclCXX.cpp
++++ b/clang/lib/CodeGen/CGDeclCXX.cpp
+@@ -351,8 +351,12 @@
+   llvm::FunctionType *atexitTy =
+       llvm::FunctionType::get(IntTy, dtorStub->getType(), false);
+ 
++  const char *AtExit = CGM.getTriple().isOSAmigaOS4() &&
++                               CGM.getLangOpts().PICLevel
++                           ? "__llvm_amigaos4_atexit"
++                           : "atexit";
+   llvm::FunctionCallee atexit =
+-      CGM.CreateRuntimeFunction(atexitTy, "atexit", llvm::AttributeList(),
++      CGM.CreateRuntimeFunction(atexitTy, AtExit, llvm::AttributeList(),
+                                 /*Local=*/true);
+   if (llvm::Function *atexitFn = dyn_cast<llvm::Function>(atexit.getCallee()))
+     atexitFn->setDoesNotThrow();
+--- a/clang/lib/Driver/ToolChains/AmigaOS4.cpp
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.cpp
+@@ -135,8 +135,12 @@
+     if (!Relocatable && !NoStdLib && !Args.hasArg(options::OPT_nodefaultlibs)) {
+       CmdArgs.push_back("--start-group");
+       if (LinkCXX) {
+-        CmdArgs.push_back(Threaded || SharedCXX ? "-l:gthr-amigaos-native.o"
+-                                                : "-l:gthr-amigaos-single.o");
++        CmdArgs.push_back("-l:clang-dso-dtors.o");
++        // The SDK's gthr objects are not PIC. An LLD-linked shared library
++        // imports the gthread functions supplied by its C++ executable.
++        if (!IsLLD || !Shared || !SharedCXX)
++          CmdArgs.push_back(Threaded || SharedCXX ? "-l:gthr-amigaos-native.o"
++                                                  : "-l:gthr-amigaos-single.o");
+         const bool StaticCXX = (Shared || Dynamic) && !SharedCXX;
+         if (StaticCXX)
+           CmdArgs.push_back("-Bstatic");

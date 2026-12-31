@@ -1,0 +1,99 @@
+--- a/clang/include/clang/Basic/TokenKinds.def
++++ b/clang/include/clang/Basic/TokenKinds.def
+@@ -411,7 +411,12 @@
+ CXX_KEYWORD_OPERATOR(xor_eq  , caretequal)
+ 
+ // C99 Keywords.
++// Some C library headers (including AmigaOS clib4) define restrict as a
++// macro in C++. Keep the spelling when it is forwarded to KEYWORD.
++#pragma push_macro("restrict")
++#undef restrict
+ C99_KEYWORD(restrict                    , 0)
++#pragma pop_macro("restrict")
+ C99_KEYWORD(inline                      , KEYCXX|KEYGNU)
+ 
+ 
+--- a/llvm/lib/Transforms/Scalar/LoopStrengthReduce.cpp
++++ b/llvm/lib/Transforms/Scalar/LoopStrengthReduce.cpp
+@@ -417,7 +417,7 @@
+   RegSortData &RSD = Pair.first->second;
+   if (Pair.second)
+     RegSequence.push_back(Reg);
+-  RSD.UsedByIndices.resize(std::max(RSD.UsedByIndices.size(), LUIdx + 1));
++  RSD.UsedByIndices.resize(std::max<size_t>(RSD.UsedByIndices.size(), LUIdx + 1));
+   RSD.UsedByIndices.set(LUIdx);
+ }
+ 
+@@ -441,7 +441,7 @@
+     if (LUIdx < UsedByIndices.size())
+       UsedByIndices[LUIdx] =
+         LastLUIdx < UsedByIndices.size() ? UsedByIndices[LastLUIdx] : false;
+-    UsedByIndices.resize(std::min(UsedByIndices.size(), LastLUIdx));
++    UsedByIndices.resize(std::min<size_t>(UsedByIndices.size(), LastLUIdx));
+   }
+ }
+ 
+--- a/lld/ELF/Thunks.cpp
++++ b/lld/ELF/Thunks.cpp
+@@ -485,9 +485,15 @@
+ public:
+   PPC32LongThunk(Ctx &ctx, Symbol &dest, int64_t addend)
+       : Thunk(ctx, dest, addend) {}
+-  uint32_t size() override { return ctx.arg.isPic ? 32 : 16; }
++  uint32_t size() override { return usesPCRelativeAddressing() ? 32 : 16; }
+   void writeTo(uint8_t *buf) override;
+   void addSymbols(ThunkSection &isec) override;
++
++private:
++  bool usesPCRelativeAddressing() const {
++    // AmigaOS can load an executable at a different address.
++    return ctx.arg.isPic || ctx.arg.emulation == "amigaos";
++  }
+ };
+ 
+ // PPC64 Plt call stubs.
+@@ -1386,11 +1392,11 @@
+   uint32_t d = ctx.arg.emulation == "amigaos" && destination.isInPlt(ctx)
+                    ? destination.getPltVA(ctx)
+                    : destination.getVA(ctx, addend);
+-  if (ctx.arg.isPic) {
++  if (usesPCRelativeAddressing()) {
+     uint32_t off = d - (getThunkTargetSym()->getVA(ctx) + 8);
+-    write32(ctx, buf + 0, 0x7c0802a6);            // mflr r12,0
++    write32(ctx, buf + 0, 0x7c0802a6);            // mflr r0
+     write32(ctx, buf + 4, 0x429f0005);            // bcl r20,r31,.+4
+-    write32(ctx, buf + 8, 0x7d8802a6);            // mtctr r12
++    write32(ctx, buf + 8, 0x7d8802a6);            // mflr r12
+     write32(ctx, buf + 12, 0x3d8c0000 | ha(off)); // addis r12,r12,off@ha
+     write32(ctx, buf + 16, 0x398c0000 | lo(off)); // addi r12,r12,off@l
+     write32(ctx, buf + 20, 0x7c0803a6);           // mtlr r0
+--- /dev/null
++++ b/lld/test/ELF/ppc32-amigaos-long-branch.s
+@@ -0,0 +1,27 @@
++# REQUIRES: ppc
++# RUN: llvm-mc -filetype=obj -triple=powerpc-unknown-amigaos4 %s -o %t.o
++# RUN: ld.lld -m amigaos -q --section-start=.text=0x1001000 --section-start=.far=0x4000000 %t.o -o %t
++# RUN: llvm-objdump -d --no-show-raw-insn %t | FileCheck %s
++
++# CHECK-LABEL: <_start>:
++# CHECK-NEXT: bl {{.*}} <__LongThunk_far>
++# CHECK-LABEL: <__LongThunk_far>:
++# CHECK-NEXT: mflr 0
++# CHECK-NEXT: bcl
++# CHECK-NEXT: mflr 12
++# CHECK-NEXT: addis 12, 12,
++# CHECK-NEXT: addi 12, 12,
++# CHECK-NEXT: mtlr 0
++# CHECK-NEXT: mtctr 12
++# CHECK-NEXT: bctr
++
++.text
++.globl _start
++_start:
++  bl far
++  blr
++
++.section .far,"ax",@progbits
++.globl far
++far:
++  blr

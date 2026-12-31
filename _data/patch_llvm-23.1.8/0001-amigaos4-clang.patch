@@ -1,0 +1,394 @@
+--- a/clang/lib/Basic/Targets.cpp
++++ b/clang/lib/Basic/Targets.cpp
+@@ -379,6 +379,8 @@
+       return std::make_unique<OpenBSDTargetInfo<PPC32TargetInfo>>(Triple, Opts);
+     case llvm::Triple::RTEMS:
+       return std::make_unique<RTEMSTargetInfo<PPC32TargetInfo>>(Triple, Opts);
++    case llvm::Triple::AmigaOS4:
++      return std::make_unique<AmigaOS4TargetInfo>(Triple, Opts);
+     case llvm::Triple::AIX:
+       return std::make_unique<AIXPPC32TargetInfo>(Triple, Opts);
+     default:
+--- a/clang/lib/Basic/Targets/PPC.h
++++ b/clang/lib/Basic/Targets/PPC.h
+@@ -439,6 +439,35 @@
+ 
+ // Note: ABI differences may eventually require us to have a separate
+ // TargetInfo for little endian.
++class LLVM_LIBRARY_VISIBILITY AmigaOS4TargetInfo : public PPC32TargetInfo {
++public:
++  AmigaOS4TargetInfo(const llvm::Triple &Triple, const TargetOptions &Opts)
++      : PPC32TargetInfo(Triple, Opts) {
++    SizeType = UnsignedInt;
++    PtrDiffType = IntPtrType = SigAtomicType = SignedInt;
++    WCharType = SignedLong;
++    WIntType = UnsignedInt;
++    LongDoubleWidth = LongDoubleAlign = 64;
++    LongDoubleFormat = &llvm::APFloat::IEEEdouble();
++    TLSSupported = false;
++  }
++
++  void getTargetDefines(const LangOptions &Opts,
++                        MacroBuilder &Builder) const override {
++    PPC32TargetInfo::getTargetDefines(Opts, Builder);
++    for (StringRef Name : {"amiga", "amigaos", "amigaos4"})
++      DefineStd(Builder, Name, Opts);
++    for (StringRef Name : {"_AMIGA", "__AMIGA", "__AMIGA__", "__AMIGAOS",
++                           "__AMIGAOS__", "__AMIGAOS4", "__AMIGAOS4__",
++                           "__PPC", "__powerpc", "_CALL_SYSV", "CLIB4",
++                           "__CLIB4", "__CLIB4__"})
++      Builder.defineMacro(Name);
++    if (Opts.GNUMode)
++      for (StringRef Name : {"AMIGA", "AMIGAOS", "AMIGAOS4", "PPC", "powerpc"})
++        Builder.defineMacro(Name);
++  }
++};
++
+ class LLVM_LIBRARY_VISIBILITY PPC64TargetInfo : public PPCTargetInfo {
+ public:
+   PPC64TargetInfo(const llvm::Triple &Triple, const TargetOptions &Opts)
+--- a/clang/lib/Driver/CMakeLists.txt
++++ b/clang/lib/Driver/CMakeLists.txt
+@@ -53,6 +53,7 @@
+   ToolChains/Arch/X86.cpp
+   ToolChains/AIX.cpp
+   ToolChains/AMDGPU.cpp
++  ToolChains/AmigaOS4.cpp
+   ToolChains/AVR.cpp
+   ToolChains/BareMetal.cpp
+   ToolChains/Clang.cpp
+--- a/clang/lib/Driver/Driver.cpp
++++ b/clang/lib/Driver/Driver.cpp
+@@ -9,6 +9,7 @@
+ #include "clang/Driver/Driver.h"
+ #include "ToolChains/AIX.h"
+ #include "ToolChains/AMDGPU.h"
++#include "ToolChains/AmigaOS4.h"
+ #include "ToolChains/AVR.h"
+ #include "ToolChains/Arch/RISCV.h"
+ #include "ToolChains/BareMetal.h"
+@@ -7164,6 +7165,12 @@
+     case llvm::Triple::Managarm:
+       TC = std::make_unique<toolchains::Managarm>(*this, Target, Args);
+       break;
++    case llvm::Triple::AmigaOS4:
++      if (Target.getArch() == llvm::Triple::ppc && Target.isOSBinFormatELF())
++        TC = std::make_unique<toolchains::AmigaOS4>(*this, Target, Args);
++      else
++        TC = std::make_unique<toolchains::Generic_GCC>(*this, Target, Args);
++      break;
+     case llvm::Triple::Serenity:
+       TC = std::make_unique<toolchains::Serenity>(*this, Target, Args);
+       break;
+--- /dev/null
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.cpp
+@@ -0,0 +1,174 @@
++//===--- AmigaOS4.cpp - AmigaOS 4 toolchain
++//---------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "AmigaOS4.h"
++#include "clang/Basic/DiagnosticDriver.h"
++#include "clang/Driver/CommonArgs.h"
++#include "clang/Driver/Compilation.h"
++#include "clang/Driver/Driver.h"
++#include "clang/Driver/InputInfo.h"
++#include "clang/Options/Options.h"
++#include "llvm/ADT/SmallString.h"
++#include "llvm/Option/ArgList.h"
++#include "llvm/Support/Path.h"
++
++using namespace clang;
++using namespace clang::driver;
++using namespace clang::driver::toolchains;
++using namespace clang::driver::tools;
++using namespace llvm::opt;
++
++namespace {
++
++class AmigaOS4Assembler final : public Tool {
++public:
++  explicit AmigaOS4Assembler(const AmigaOS4 &TC)
++      : Tool("AmigaOS4::Assembler", "ppc-amigaos-as", TC) {}
++  bool hasIntegratedCPP() const override { return false; }
++
++  void ConstructJob(Compilation &C, const JobAction &JA,
++                    const InputInfo &Output, const InputInfoList &Inputs,
++                    const ArgList &Args,
++                    const char *LinkingOutput) const override {
++    ArgStringList CmdArgs{"-mppc", "-many", "-mbig"};
++    Args.AddAllArgs(CmdArgs, options::OPT_I);
++    Args.AddAllArgValues(CmdArgs, options::OPT_Wa_COMMA,
++                         options::OPT_Xassembler);
++    CmdArgs.push_back("-o");
++    CmdArgs.push_back(Output.getFilename());
++    for (const InputInfo &Input : Inputs)
++      CmdArgs.push_back(Input.getFilename());
++
++    const char *Exec =
++        Args.MakeArgString(getToolChain().GetProgramPath(getShortName()));
++    C.addCommand(std::make_unique<Command>(JA, *this,
++                                           ResponseFileSupport::AtFileCurCP(),
++                                           Exec, CmdArgs, Inputs, Output));
++  }
++};
++
++class AmigaOS4Linker final : public Tool {
++public:
++  explicit AmigaOS4Linker(const AmigaOS4 &TC)
++      : Tool("AmigaOS4::Linker", "ppc-amigaos-ld", TC) {}
++  bool hasIntegratedCPP() const override { return false; }
++  bool isLinkJob() const override { return true; }
++
++  void ConstructJob(Compilation &C, const JobAction &JA,
++                    const InputInfo &Output, const InputInfoList &Inputs,
++                    const ArgList &Args,
++                    const char *LinkingOutput) const override {
++    const ToolChain &TC = getToolChain();
++    const bool Relocatable = Args.hasArg(options::OPT_r);
++    const bool NoStdLib = Args.hasArg(options::OPT_nostdlib);
++    const bool StartFiles =
++        !Relocatable && !NoStdLib && !Args.hasArg(options::OPT_nostartfiles);
++
++    if (const Arg *A = Args.getLastArg(options::OPT_shared, options::OPT_pie)) {
++      TC.getDriver().Diag(diag::err_drv_unsupported_opt_for_target)
++          << A->getSpelling() << TC.getTripleString();
++      return;
++    }
++
++    ArgStringList CmdArgs{"-m", "amigaos"};
++    if (!Relocatable)
++      CmdArgs.append({"--defsym", "__amigaos4__=1", "-Bstatic", "-q", "-d"});
++    Args.addAllArgs(CmdArgs, {options::OPT_r, options::OPT_s, options::OPT_T,
++                              options::OPT_u});
++    CmdArgs.append({"-o", Output.getFilename()});
++
++    const std::string Root = TC.computeSysRoot();
++    auto AddStartFile = [&](StringRef Name) {
++      SmallString<128> Path(Root);
++      llvm::sys::path::append(Path, "clib4", "lib", Name);
++      CmdArgs.push_back(Args.MakeArgString(Path));
++    };
++
++    Args.AddAllArgs(CmdArgs, options::OPT_L);
++    for (StringRef Dir : {"clib4/lib", "clib4/lib/gcc", "local/clib4/lib",
++                          "local/common/lib"}) {
++      SmallString<128> Path(Root);
++      llvm::sys::path::append(Path, Dir);
++      CmdArgs.push_back(Args.MakeArgString("-L" + Path));
++    }
++
++    if (StartFiles) {
++      AddStartFile("crtbegin.o");
++      AddStartFile("crt0.o");
++    }
++    AddLinkerInputs(TC, Inputs, Args, CmdArgs, JA);
++    if (!Relocatable && !NoStdLib && !Args.hasArg(options::OPT_nodefaultlibs)) {
++      CmdArgs.append({"--start-group", "-lgcc", "-lgcc_eh"});
++      if (Args.hasArg(options::OPT_pthread))
++        CmdArgs.push_back("-lpthread");
++      if (!Args.hasArg(options::OPT_nolibc))
++        CmdArgs.push_back("-lc");
++      CmdArgs.push_back("--end-group");
++    }
++    if (StartFiles)
++      AddStartFile("crtend.o");
++
++    const char *Exec = Args.MakeArgString(TC.GetLinkerPath());
++    C.addCommand(std::make_unique<Command>(JA, *this,
++                                           ResponseFileSupport::AtFileCurCP(),
++                                           Exec, CmdArgs, Inputs, Output));
++  }
++};
++
++} // namespace
++
++AmigaOS4::AmigaOS4(const Driver &D, const llvm::Triple &Triple,
++                   const ArgList &Args)
++    : ToolChain(D, Triple, Args) {
++  getProgramPaths().push_back(D.Dir);
++}
++
++std::string AmigaOS4::computeSysRoot() const {
++  if (!getDriver().SysRoot.empty())
++    return getDriver().SysRoot;
++  SmallString<128> Root(getDriver().Dir);
++  llvm::sys::path::remove_filename(Root);
++  llvm::sys::path::append(Root, "ppc-amigaos", "SDK");
++  return std::string(Root);
++}
++
++void AmigaOS4::AddClangSystemIncludeArgs(const ArgList &Args,
++                                         ArgStringList &CC1Args) const {
++  if (Args.hasArg(options::OPT_nostdinc))
++    return;
++  if (!Args.hasArg(options::OPT_nobuiltininc)) {
++    SmallString<128> Includes(getDriver().ResourceDir);
++    llvm::sys::path::append(Includes, "include");
++    addSystemInclude(Args, CC1Args, Includes);
++  }
++  if (Args.hasArg(options::OPT_nostdlibinc))
++    return;
++
++  const std::string Root = computeSysRoot();
++  for (StringRef Dir :
++       {"clib4/include", "local/clib4/include", "include/include_h",
++        "include/netinclude", "local/common/include"}) {
++    SmallString<128> Includes(Root);
++    llvm::sys::path::append(Includes, Dir);
++    addSystemInclude(Args, CC1Args, Includes);
++  }
++}
++
++void AmigaOS4::addClangTargetOptions(const ArgList &Args,
++                                     ArgStringList &CC1Args, BoundArch,
++                                     Action::OffloadKind) const {
++  CC1Args.push_back("-nostdsysteminc");
++  // The clib4 startup files use the GNU constructor and destructor lists.
++  if (!Args.hasFlag(options::OPT_fuse_init_array,
++                    options::OPT_fno_use_init_array, false))
++    CC1Args.push_back("-fno-use-init-array");
++}
++
++Tool *AmigaOS4::buildAssembler() const { return new AmigaOS4Assembler(*this); }
++Tool *AmigaOS4::buildLinker() const { return new AmigaOS4Linker(*this); }
+--- /dev/null
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.h
+@@ -0,0 +1,44 @@
++//===--- AmigaOS4.h - AmigaOS 4 toolchain -----------------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_CLANG_LIB_DRIVER_TOOLCHAINS_AMIGAOS4_H
++#define LLVM_CLANG_LIB_DRIVER_TOOLCHAINS_AMIGAOS4_H
++
++#include "clang/Driver/ToolChain.h"
++#include "llvm/Support/Compiler.h"
++
++namespace clang::driver::toolchains {
++
++class LLVM_LIBRARY_VISIBILITY AmigaOS4 final : public ToolChain {
++public:
++  AmigaOS4(const Driver &D, const llvm::Triple &Triple,
++           const llvm::opt::ArgList &Args);
++
++  bool isPICDefault() const override { return false; }
++  bool isPIEDefault(const llvm::opt::ArgList &) const override { return false; }
++  bool isPICDefaultForced() const override { return false; }
++  bool hasBlocksRuntime() const override { return false; }
++  const char *getDefaultLinker() const override { return "ppc-amigaos-ld"; }
++
++  std::string computeSysRoot() const override;
++  void
++  AddClangSystemIncludeArgs(const llvm::opt::ArgList &Args,
++                            llvm::opt::ArgStringList &CC1Args) const override;
++  void
++  addClangTargetOptions(const llvm::opt::ArgList &Args,
++                        llvm::opt::ArgStringList &CC1Args, BoundArch BA,
++                        Action::OffloadKind DeviceOffloadKind) const override;
++
++protected:
++  Tool *buildAssembler() const override;
++  Tool *buildLinker() const override;
++};
++
++} // namespace clang::driver::toolchains
++
++#endif
+--- /dev/null
++++ b/clang/test/Driver/amigaos4.c
+@@ -0,0 +1,27 @@
++// RUN: %clang --target=powerpc-unknown-amigaos4 --sysroot=%S/amiga-sdk -### %s 2>&1 | FileCheck %s
++// RUN: %clang --target=ppc-amigaos --sysroot=%S/amiga-sdk -fno-integrated-as -### %s 2>&1 | FileCheck %s --check-prefix=AS
++// RUN: %clang --target=ppc-amigaos --sysroot=%S/amiga-sdk -nostdlib -### %s 2>&1 | FileCheck %s --check-prefix=NOLIB
++// RUN: %clang --target=ppc-amigaos --sysroot=%S/amiga-sdk -r -### %s 2>&1 | FileCheck %s --check-prefix=RELOC
++// RUN: %clang --target=ppc-amigaos --sysroot=%S/amiga-sdk -pthread -### %s 2>&1 | FileCheck %s --check-prefix=PTHREAD
++
++// CHECK: "-triple" "powerpc-unknown-amigaos4"
++// CHECK-SAME: "-nostdsysteminc"
++// CHECK-SAME: "-fno-use-init-array"
++// CHECK-SAME: "-internal-isystem" "{{.*}}amiga-sdk/clib4/include"
++// CHECK-SAME: "-internal-isystem" "{{.*}}amiga-sdk/include/include_h"
++// CHECK: "{{.*}}ppc-amigaos-ld{{(.exe)?}}" "-m" "amigaos" "--defsym" "__amigaos4__=1" "-Bstatic" "-q" "-d"
++// CHECK-SAME: "{{.*}}amiga-sdk/clib4/lib/crtbegin.o" "{{.*}}amiga-sdk/clib4/lib/crt0.o" "{{.*}}.o" "--start-group" "-lgcc" "-lgcc_eh" "-lc" "--end-group" "{{.*}}amiga-sdk/clib4/lib/crtend.o"
++
++// AS: "{{.*}}ppc-amigaos-as{{(.exe)?}}" "-mppc" "-many" "-mbig"
++
++// NOLIB: "{{.*}}ppc-amigaos-ld{{(.exe)?}}" "-m" "amigaos"
++// NOLIB-NOT: crt{{.*}}.o
++// NOLIB-NOT: "-lc"
++// NOLIB-NOT: "-lgcc"
++
++// RELOC: "{{.*}}ppc-amigaos-ld{{(.exe)?}}" "-m" "amigaos" "-r"
++// RELOC-NOT: "--defsym"
++// RELOC-NOT: crt{{.*}}.o
++// RELOC-NOT: "-lc"
++
++// PTHREAD: "-lpthread" "-lc"
+--- /dev/null
++++ b/clang/test/Preprocessor/amigaos4.c
+@@ -0,0 +1,12 @@
++// RUN: %clang --target=powerpc-unknown-amigaos4 -E -dM %s | FileCheck %s
++
++// CHECK-DAG: #define __AMIGAOS4__ 1
++// CHECK-DAG: #define __BIG_ENDIAN__ 1
++// CHECK-DAG: #define __CHAR_UNSIGNED__ 1
++// CHECK-DAG: #define __CLIB4__ 1
++// CHECK-DAG: #define __INTPTR_TYPE__ int
++// CHECK-DAG: #define __SIZEOF_LONG_DOUBLE__ 8
++// CHECK-DAG: #define __SIZEOF_POINTER__ 4
++// CHECK-DAG: #define __SIZE_TYPE__ unsigned int
++// CHECK-DAG: #define __WCHAR_TYPE__ long int
++// CHECK-DAG: #define __amigaos4__ 1
+--- a/llvm/include/llvm/TargetParser/Triple.h
++++ b/llvm/include/llvm/TargetParser/Triple.h
+@@ -349,7 +349,8 @@
+     Firmware,
+     QURT,
+     H2,
+-    LastOSType = H2
++    AmigaOS4,
++    LastOSType = AmigaOS4
+   };
+   enum EnvironmentType {
+     UnknownEnvironment,
+@@ -766,6 +767,9 @@
+            Env == Triple::GNUSF || Env == Triple::GNUX32;
+   }
+ 
++  /// Tests whether the OS is AmigaOS 4.
++  bool isOSAmigaOS4() const { return getOS() == Triple::AmigaOS4; }
++
+   /// Tests whether the OS is Haiku.
+   bool isOSHaiku() const { return getOS() == Triple::Haiku; }
+ 
+--- a/llvm/include/llvm/TargetParser/TripleName.def
++++ b/llvm/include/llvm/TargetParser/TripleName.def
+@@ -81,6 +81,7 @@
+ TRIPLE_OS(Firmware, "firmware")
+ TRIPLE_OS(QURT, "qurt")
+ TRIPLE_OS(H2, "h2")
++TRIPLE_OS(AmigaOS4, "amigaos4")
+ 
+ #undef TRIPLE_OS
+ #undef TRIPLE_OS_ALIAS
+--- a/llvm/lib/TargetParser/Triple.cpp
++++ b/llvm/lib/TargetParser/Triple.cpp
+@@ -748,6 +748,8 @@
+ }
+ 
+ static Triple::OSType parseOS(StringRef OSName) {
++  if (OSName == "amigaos")
++    return Triple::AmigaOS4;
+   return StringSwitch<Triple::OSType>(OSName)
+ #define TRIPLE_OS(Enum, Name) .StartsWith(Name, Triple::Enum)
+ #define TRIPLE_OS_ALIAS(Enum, AliasName) .StartsWith(AliasName, Triple::Enum)

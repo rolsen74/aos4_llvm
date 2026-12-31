@@ -1,0 +1,103 @@
+--- a/flang-rt/lib/runtime/environment.cpp
++++ b/flang-rt/lib/runtime/environment.cpp
+@@ -10,6 +10,7 @@
+ #include "environment-default-list.h"
+ #include "flang-rt/runtime/memory.h"
+ #include "flang-rt/runtime/tools.h"
++#include <cerrno>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -22,6 +23,8 @@
+ // in the code of a shared library makes it fail to link with -Wl,--no-undefined
+ // See https://reviews.freebsd.org/D30842#840642
+ #include <dlfcn.h>
++#elif defined(__amigaos4__)
++#include <unistd.h>
+ #elif RT_GPU_TARGET
+ // GPU targets do not provide environ.
+ #else
+--- a/flang-rt/lib/runtime/misc-intrinsic.cpp
++++ b/flang-rt/lib/runtime/misc-intrinsic.cpp
+@@ -12,6 +12,7 @@
+ #include "flang-rt/runtime/tools.h"
+ #include "flang/Common/optional.h"
+ #include <algorithm>
++#include <cerrno>
+ #include <cstdio>
+ #include <cstring>
+ 
+--- a/flang-rt/lib/runtime/extensions.cpp
++++ b/flang-rt/lib/runtime/extensions.cpp
+@@ -21,6 +21,7 @@
+ #include "flang/Runtime/io-api.h"
+ #include "flang/Runtime/iostat-consts.h"
+ #include <atomic>
++#include <cerrno>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstring>
+--- a/flang-rt/lib/runtime/execute.cpp
++++ b/flang-rt/lib/runtime/execute.cpp
+@@ -117,6 +117,8 @@
+       CheckAndCopyCharsToDescriptor(cmdmsg, "Command not found.");
+     }
+   }
++#elif defined(__amigaos4__)
++  // clib4 returns the AmigaDOS command status directly.
+ #else
+ 
+ #if defined(WIFSIGNALED) && defined(WTERMSIG)
+@@ -267,6 +269,14 @@
+       }
+     }
+     FreeMemory(wcmd);
++#elif defined(__amigaos4__)
++    constexpr char msg[]{"Asynchronous command execution is unavailable"};
++    if (!cmdstat) {
++      terminator.Crash(msg);
++    } else {
++      StoreIntToDescriptor(cmdstat, ASYNC_NO_SUPPORT_ERR, terminator);
++      CheckAndCopyCharsToDescriptor(cmdmsg, msg);
++    }
+ #else
+     // Flush all the output streams before fork() in order to avoid parent's
+     // buffered output to be replicated on the child. (Note: the issue of
+--- a/flang-rt/lib/runtime/time-intrinsic.cpp
++++ b/flang-rt/lib/runtime/time-intrinsic.cpp
+@@ -191,7 +191,7 @@
+   return ConvertSecondsNanosecondsToCount(kind, sec, nsec);
+ }
+ 
+-#ifndef _AIX
++#if !defined(_AIX) && defined(TIME_UTC)
+ // More accurate version with nanosecond accuracy
+ template <typename Unused = void>
+ [[maybe_unused]] static count_t GetSystemClockCount(
+@@ -207,7 +207,7 @@
+   // with the requested kind at the call site.
+   return ConvertTimeSpecToCount(kind, tspec);
+ }
+-#endif // !_AIX
++#endif // !_AIX && TIME_UTC
+ #endif // !NO_TIMESPEC
+ 
+ template <typename Unused = void>
+--- a/flang-rt/lib/runtime/trampoline.cpp
++++ b/flang-rt/lib/runtime/trampoline.cpp
+@@ -193,6 +193,7 @@
+   static constexpr std::size_t kInvalidIndex{~std::size_t{0}};
+ 
+   void ensureInitialized() {
++#if TRAMPOLINE_ARCH_SUPPORTED
+     if (initialized_) {
+       return;
+     }
+@@ -301,6 +302,7 @@
+     }
+     freeList_[poolSize_ - 1] = kInvalidIndex;
+     freeHead_ = 0;
++#endif
+   }
+ 
+   /// Generate platform-specific trampoline stubs in the code region.

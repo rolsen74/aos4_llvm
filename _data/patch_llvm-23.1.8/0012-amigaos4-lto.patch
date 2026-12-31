@@ -1,0 +1,48 @@
+--- a/clang/lib/Driver/ToolChains/AmigaOS4.cpp
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.cpp
+@@ -131,6 +131,9 @@
+       if (!Shared)
+         AddStartFile("crt0.o");
+     }
++    if (IsLLD)
++      if (auto Mode = TC.getLTOMode(Args); Mode != LTOK_None)
++        addLTOOptions(TC, Args, CmdArgs, Output, Inputs, Mode == LTOK_Thin);
+     AddLinkerInputs(TC, Inputs, Args, CmdArgs, JA);
+     if (!Relocatable && !NoStdLib && !Args.hasArg(options::OPT_nodefaultlibs)) {
+       CmdArgs.push_back("--start-group");
+@@ -183,6 +186,12 @@
+   getProgramPaths().push_back(D.Dir);
+ }
+ 
++bool AmigaOS4::HasNativeLLVMSupport() const {
++  bool IsLLD = false;
++  GetLinkerPath(&IsLLD);
++  return IsLLD;
++}
++
+ std::string AmigaOS4::computeSysRoot() const {
+   if (!getDriver().SysRoot.empty())
+     return getDriver().SysRoot;
+--- a/clang/lib/Driver/ToolChains/AmigaOS4.h
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.h
+@@ -24,6 +24,7 @@
+   bool isPIEDefault(const llvm::opt::ArgList &) const override { return false; }
+   bool isPICDefaultForced() const override { return false; }
+   bool hasBlocksRuntime() const override { return false; }
++  bool HasNativeLLVMSupport() const override;
+   const char *getDefaultLinker() const override { return "ppc-amigaos-ld"; }
+ 
+   llvm::ExceptionHandling GetExceptionModel(
+--- a/lld/ELF/LTO.cpp
++++ b/lld/ELF/LTO.cpp
+@@ -58,6 +58,10 @@
+ 
+   // LLD supports the new relocations and address-significance tables.
+   c.Options = initTargetOptionsFromCodeGenFlags();
++  if (ctx.arg.emulation == "amigaos") {
++    c.Options.UseInitArray = false;
++    c.Options.EmulatedTLS = true;
++  }
+   c.Options.EmitAddrsig = true;
+   for (StringRef C : ctx.arg.mllvmOpts)
+     c.MllvmArgs.emplace_back(C.str());

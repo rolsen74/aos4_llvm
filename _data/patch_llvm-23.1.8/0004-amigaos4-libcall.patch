@@ -1,0 +1,302 @@
+--- a/clang/include/clang/Basic/Attr.td
++++ b/clang/include/clang/Basic/Attr.td
+@@ -3576,6 +3576,16 @@
+   let Documentation = [LinearVarargsDocs];
+ }
+ 
++def AmigaLibCall : TypeAttr, TargetSpecificAttr<TargetAmigaOS4> {
++  let Spellings = [GCC<"libcall">];
++  let Documentation = [AmigaLibCallDocs];
++}
++
++def AmigaLibCall2 : TypeAttr, TargetSpecificAttr<TargetAmigaOS4> {
++  let Spellings = [GCC<"libcall2">];
++  let Documentation = [AmigaLibCallDocs];
++}
++
+ def M68kRTD: DeclOrTypeAttr {
+   let Spellings = [Clang<"m68k_rtd">];
+   let Documentation = [M68kRTDDocs];
+--- a/clang/include/clang/Basic/AttrDocs.td
++++ b/clang/include/clang/Basic/AttrDocs.td
+@@ -3792,6 +3792,18 @@
+   }];
+ }
+ 
++def AmigaLibCallDocs : Documentation {
++  let Category = DocCatCallingConvs;
++  let Content = [{
++On 32-bit AmigaOS 4 PowerPC, a call through a structure or union field
++marked `libcall` or `libcall2` receives a pointer to that object as its
++first argument. The function pointer prototype includes this argument.
++Calling a standalone pointer, such as a pointer copied from the field,
++requires passing every argument explicitly. `libcall` also uses
++`linearvarargs` for variadic function types.
++  }];
++}
++
+ def M68kRTDDocs : Documentation {
+   let Category = DocCatCallingConvs;
+   let Content = [{
+--- a/clang/lib/AST/TypePrinter.cpp
++++ b/clang/lib/AST/TypePrinter.cpp
+@@ -2110,6 +2110,12 @@
+    break;
+   }
+   case attr::LinearVarargs: OS << "linearvarargs"; break;
++  case attr::AmigaLibCall:
++    OS << "libcall";
++    break;
++  case attr::AmigaLibCall2:
++    OS << "libcall2";
++    break;
+   case attr::AArch64VectorPcs: OS << "aarch64_vector_pcs"; break;
+   case attr::AArch64SVEPcs: OS << "aarch64_sve_pcs"; break;
+   case attr::IntelOclBicc:
+--- a/clang/lib/Headers/amiga_taglists.h
++++ b/clang/lib/Headers/amiga_taglists.h
+@@ -122,7 +122,7 @@
+ #elif defined(__amigaos4__) && defined(__powerpc__)
+ 
+ // Keep the interface definitions but supply Self explicitly from the macros
+-// below. The SDK's inline4 macros rely on the GCC libcall extension.
++// below so these calls also work with headers that leave APICALL empty.
+ #pragma push_macro("__USE_INLINE__")
+ #undef __USE_INLINE__
+ #include <proto/asl.h>
+@@ -132,39 +132,41 @@
+ #include <proto/utility.h>
+ #pragma pop_macro("__USE_INLINE__")
+ 
+-#define OpenLibrary(...) (IExec->OpenLibrary)(IExec, __VA_ARGS__)
+-#define CloseLibrary(...) (IExec->CloseLibrary)(IExec, __VA_ARGS__)
+-#define GetInterface(...) (IExec->GetInterface)(IExec, __VA_ARGS__)
+-#define DropInterface(...) (IExec->DropInterface)(IExec, __VA_ARGS__)
++#define OpenLibrary(...) (*IExec->OpenLibrary)(IExec, __VA_ARGS__)
++#define CloseLibrary(...) (*IExec->CloseLibrary)(IExec, __VA_ARGS__)
++#define GetInterface(...) (*IExec->GetInterface)(IExec, __VA_ARGS__)
++#define DropInterface(...) (*IExec->DropInterface)(IExec, __VA_ARGS__)
+ 
+ #define OpenWindowTagList(...)                                                 \
+-  (IIntuition->OpenWindowTagList)(IIntuition, __VA_ARGS__)
++  (*IIntuition->OpenWindowTagList)(IIntuition, __VA_ARGS__)
+ #define OpenScreenTagList(...)                                                 \
+-  (IIntuition->OpenScreenTagList)(IIntuition, __VA_ARGS__)
+-#define CloseWindow(...) (IIntuition->CloseWindow)(IIntuition, __VA_ARGS__)
+-#define CloseScreen(...) (IIntuition->CloseScreen)(IIntuition, __VA_ARGS__)
++  (*IIntuition->OpenScreenTagList)(IIntuition, __VA_ARGS__)
++#define CloseWindow(...) (*IIntuition->CloseWindow)(IIntuition, __VA_ARGS__)
++#define CloseScreen(...) (*IIntuition->CloseScreen)(IIntuition, __VA_ARGS__)
+ #define SetWindowPointerA(...)                                                 \
+-  (IIntuition->SetWindowPointerA)(IIntuition, __VA_ARGS__)
+-#define NewObjectA(...) (IIntuition->NewObjectA)(IIntuition, __VA_ARGS__)
+-#define DisposeObject(...) (IIntuition->DisposeObject)(IIntuition, __VA_ARGS__)
+-#define SetAttrsA(...) (IIntuition->SetAttrsA)(IIntuition, __VA_ARGS__)
++  (*IIntuition->SetWindowPointerA)(IIntuition, __VA_ARGS__)
++#define NewObjectA(...) (*IIntuition->NewObjectA)(IIntuition, __VA_ARGS__)
++#define DisposeObject(...) (*IIntuition->DisposeObject)(IIntuition, __VA_ARGS__)
++#define SetAttrsA(...) (*IIntuition->SetAttrsA)(IIntuition, __VA_ARGS__)
+ #define SetGadgetAttrsA(...)                                                   \
+-  (IIntuition->SetGadgetAttrsA)(IIntuition, __VA_ARGS__)
++  (*IIntuition->SetGadgetAttrsA)(IIntuition, __VA_ARGS__)
+ #define SetWindowAttrsA(...)                                                   \
+-  (IIntuition->SetWindowAttrsA)(IIntuition, __VA_ARGS__)
+-
+-#define FindTagItem(...) (IUtility->FindTagItem)(IUtility, __VA_ARGS__)
+-#define GetTagData(...) (IUtility->GetTagData)(IUtility, __VA_ARGS__)
+-#define NextTagItem(...) (IUtility->NextTagItem)(IUtility, __VA_ARGS__)
+-
+-#define AllocDosObject(...) (IDOS->AllocDosObject)(IDOS, __VA_ARGS__)
++  (*IIntuition->SetWindowAttrsA)(IIntuition, __VA_ARGS__)
++
++#define FindTagItem(...) (*IUtility->FindTagItem)(IUtility, __VA_ARGS__)
++#define GetTagData(...) (*IUtility->GetTagData)(IUtility, __VA_ARGS__)
++#define NextTagItem(...) (*IUtility->NextTagItem)(IUtility, __VA_ARGS__)
++
++#define CallHookPkt(...) (*IUtility->CallHookPkt)(IUtility, __VA_ARGS__)
++
++#define AllocDosObject(...) (*IDOS->AllocDosObject)(IDOS, __VA_ARGS__)
+ #define AllocDosObjectTagList(...)                                             \
+-  (IDOS->AllocDosObjectTagList)(IDOS, __VA_ARGS__)
+-#define FreeDosObject(...) (IDOS->FreeDosObject)(IDOS, __VA_ARGS__)
+-
+-#define AllocAslRequest(...) (IAsl->AllocAslRequest)(IAsl, __VA_ARGS__)
+-#define FreeAslRequest(...) (IAsl->FreeAslRequest)(IAsl, __VA_ARGS__)
+-#define AslRequest(...) (IAsl->AslRequest)(IAsl, __VA_ARGS__)
++  (*IDOS->AllocDosObjectTagList)(IDOS, __VA_ARGS__)
++#define FreeDosObject(...) (*IDOS->FreeDosObject)(IDOS, __VA_ARGS__)
++
++#define AllocAslRequest(...) (*IAsl->AllocAslRequest)(IAsl, __VA_ARGS__)
++#define FreeAslRequest(...) (*IAsl->FreeAslRequest)(IAsl, __VA_ARGS__)
++#define AslRequest(...) (*IAsl->AslRequest)(IAsl, __VA_ARGS__)
+ 
+ #else
+ #error "amiga_taglists.h requires an AmigaOS 3 M68k or AmigaOS 4 PowerPC target"
+--- a/clang/lib/Sema/SemaExpr.cpp
++++ b/clang/lib/Sema/SemaExpr.cpp
+@@ -6797,6 +6797,24 @@
+              OverloadExpr, UnresolvedMemberExpr, UnaryOperator>(E);
+ }
+ 
++// Match the attribute on either side of the pointer, including through typedefs.
++static bool isAmigaLibCall(const ASTContext &Context, QualType Type) {
++  while (true) {
++    if (const auto *AT = dyn_cast<AttributedType>(Type.getTypePtr()))
++      if (AT->getAttrKind() == attr::AmigaLibCall ||
++          AT->getAttrKind() == attr::AmigaLibCall2)
++        return true;
++    if (const auto *PT = dyn_cast<PointerType>(Type.getTypePtr()))
++      Type = PT->getPointeeType();
++    else {
++      QualType Desugared = Type.getSingleStepDesugaredType(Context);
++      if (Desugared == Type)
++        return false;
++      Type = Desugared;
++    }
++  }
++}
++
+ ExprResult Sema::BuildCallExpr(Scope *Scope, Expr *Fn, SourceLocation LParenLoc,
+                                MultiExprArg ArgExprs, SourceLocation RParenLoc,
+                                Expr *ExecConfig, bool IsExecConfig,
+@@ -7033,6 +7051,44 @@
+            "should only occur in error-recovery path.");
+     return CallExpr::Create(Context, Fn, ArgExprs, Context.DependentTy,
+                             VK_PRValue, RParenLoc, CurFPFeatureOverrides());
++  }
++  if (Context.getTargetInfo().getTriple().isOSAmigaOS4() && !ExecConfig) {
++    auto *Member = dyn_cast<MemberExpr>(Fn->IgnoreParens());
++    if (Member && Member->isLValue() && isa<FieldDecl>(Member->getMemberDecl()) &&
++        isAmigaLibCall(Context, Member->getType())) {
++      Expr *Base = Member->getBase();
++      if (!Member->isArrow()) {
++        ExprResult Address = CreateBuiltinUnaryOp(Member->getOperatorLoc(),
++                                                  UO_AddrOf, Base);
++        if (Address.isInvalid())
++          return ExprError();
++        Base = Address.get();
++      }
++
++      // Use the same interface pointer for the load and for Self, even when
++      // computing the base has side effects. Keep the written call for C++
++      // template instantiation and AST clients.
++      auto *Self = new (Context)
++          OpaqueValueExpr(Base->getExprLoc(), Base->getType(), VK_PRValue,
++                          OK_Ordinary, Base);
++      auto *Callee = MemberExpr::Create(
++          Context, Self, /*IsArrow=*/true, Member->getOperatorLoc(),
++          Member->getQualifierLoc(), SourceLocation(), Member->getMemberDecl(),
++          Member->getFoundDecl(), Member->getMemberNameInfo(), nullptr,
++          Member->getType(), Member->getValueKind(), Member->getObjectKind(),
++          Member->isNonOdrUse());
++      SmallVector<Expr *, 8> Args{Self};
++      Args.append(ArgExprs.begin(), ArgExprs.end());
++      ExprResult Call = BuildResolvedCallExpr(Callee, NDecl, LParenLoc, Args,
++                                              RParenLoc, nullptr);
++      if (Call.isInvalid())
++        return ExprError();
++      Expr *Semantic = Call.get();
++      auto *Syntax = CallExpr::Create(
++          Context, Fn, ArgExprs, Semantic->getType(), Semantic->getValueKind(),
++          RParenLoc, CurFPFeatureOverrides());
++      return PseudoObjectExpr::Create(Context, Syntax, {Self, Semantic}, 1);
++    }
+   }
+   return BuildResolvedCallExpr(Fn, NDecl, LParenLoc, ArgExprs, RParenLoc,
+                                ExecConfig, IsExecConfig);
+--- a/clang/lib/Sema/SemaType.cpp
++++ b/clang/lib/Sema/SemaType.cpp
+@@ -167,6 +167,8 @@
+   case ParsedAttr::AT_ArmAgnostic:                                             \
+   case ParsedAttr::AT_AnyX86NoCallerSavedRegisters:                            \
+   case ParsedAttr::AT_AnyX86NoCfCheck:                                         \
++  case ParsedAttr::AT_AmigaLibCall:                                             \
++  case ParsedAttr::AT_AmigaLibCall2:                                            \
+     CALLING_CONV_ATTRS_CASELIST
+ 
+ // Microsoft-specific type qualifiers.
+@@ -8345,6 +8347,28 @@
+     return handleNonBlockingNonAllocatingTypeAttr(state, attr, type, unwrapped);
+   }
+ 
++  if (attr.getKind() == ParsedAttr::AT_AmigaLibCall ||
++      attr.getKind() == ParsedAttr::AT_AmigaLibCall2) {
++    if (S.CheckAttrTarget(attr) || S.CheckAttrNoArgs(attr))
++      return true;
++    if (!unwrapped.isFunctionType())
++      return false;
++
++    const auto *Fn = unwrapped.get();
++    const auto *Proto = dyn_cast<FunctionProtoType>(Fn);
++    const bool IsLibCall = attr.getKind() == ParsedAttr::AT_AmigaLibCall;
++    QualType Equivalent = type;
++    if (IsLibCall && Proto && Proto->isVariadic()) {
++      auto Info = Fn->getExtInfo().withCallingConv(CC_PPCAmigaOS4LinearVarargs);
++      Equivalent = unwrapped.wrap(S, S.Context.adjustFunctionType(Fn, Info));
++    }
++    Attr *A = IsLibCall ? static_cast<Attr *>(
++                             createSimpleAttr<AmigaLibCallAttr>(S.Context, attr))
++                       : createSimpleAttr<AmigaLibCall2Attr>(S.Context, attr);
++    type = state.getAttributedType(A, type, Equivalent);
++    return true;
++  }
++
+   // Delay if the type didn't work out to a function.
+   if (!unwrapped.isFunctionType()) return false;
+ 
+--- /dev/null
++++ b/clang/test/CodeGen/amigaos4-libcall.c
+@@ -0,0 +1,53 @@
++// RUN: %clang_cc1 -triple powerpc-unknown-amigaos4 -verify -emit-llvm -O1 -o - %s | FileCheck %s
++// RUN: %clang_cc1 -triple powerpc-unknown-amigaos4 -x c++ -DTEST_CXX -verify -emit-llvm -O1 -o - %s | FileCheck %s --check-prefix=CXX
++// expected-no-diagnostics
++
++struct Interface;
++typedef int __attribute__((libcall)) Method(struct Interface *, int);
++struct Interface {
++  Method *fixed;
++  int __attribute__((libcall)) (*linear)(struct Interface *, int, ...);
++  int __attribute__((libcall2)) (*ordinary)(struct Interface *, int, ...);
++};
++
++struct Interface *get_interface(void);
++
++#ifdef TEST_CXX
++// Exercise both dependent calls and calls already resolved at definition time.
++template <class T> int invoke(T *iface, struct Interface *fixed) {
++  return iface->fixed(3) + fixed->fixed(4);
++}
++extern "C" int instantiate(struct Interface *iface) {
++  return invoke(iface, iface);
++}
++// CXX-LABEL: define{{.*}} @instantiate(
++// CXX: call{{.*}} i32 %{{.*}}(ptr{{.*}} %iface, i32{{.*}} 3)
++// CXX: call{{.*}} i32 %{{.*}}(ptr{{.*}} %iface, i32{{.*}} 4)
++#else
++// CHECK-LABEL: define{{.*}} @call_fixed(
++// CHECK: [[SELF:%.*]] = {{(tail )?}}call ptr @get_interface()
++// CHECK-NOT: @get_interface
++// CHECK: [[FN:%.*]] = load ptr, ptr [[SELF]]
++// CHECK: call{{.*}} i32 [[FN]](ptr{{.*}} [[SELF]], i32{{.*}} 7)
++int call_fixed(void) { return (get_interface()->fixed)(7); }
++
++// CHECK-LABEL: define{{.*}} @call_linear(
++// CHECK: call cc{{[0-9]+}} i32 (ptr, i32, ...) %{{.*}}(ptr{{.*}} %iface, i32{{.*}} 8, double{{.*}} 2.500000e+00)
++int call_linear(struct Interface iface) { return iface.linear(8, 2.5); }
++
++// CHECK-LABEL: define{{.*}} @call_ordinary(
++// CHECK: call i32 (ptr, i32, ...) %{{.*}}(ptr{{.*}} %iface, i32{{.*}} 9, double{{.*}} 3.500000e+00)
++int call_ordinary(struct Interface *iface) { return iface->ordinary(9, 3.5); }
++
++// CHECK-LABEL: define{{.*}} @call_explicit(
++// CHECK: call{{.*}} i32 %{{.*}}(ptr{{.*}} %iface, i32{{.*}} 10)
++int call_explicit(struct Interface *iface) {
++  return (*iface->fixed)(iface, 10);
++}
++
++// CHECK-LABEL: define{{.*}} @call_detached(
++// CHECK: call{{.*}} i32 %{{.*}}(ptr{{.*}} %iface, i32{{.*}} 11)
++int call_detached(Method *method, struct Interface *iface) {
++  return method(iface, 11);
++}
++#endif

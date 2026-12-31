@@ -1,0 +1,53 @@
+--- a/lld/ELF/InputSection.cpp
++++ b/lld/ELF/InputSection.cpp
+@@ -474,6 +474,20 @@
+   InputSectionBase *sec = getRelocatedSection();
+   (void)sec->contentMaybeDecompress(); // uncompress if needed
+ 
++  // AmigaOS reapplies emitted relocations at load time. Keep a branch
++  // redirected through its range-extension thunk when the loader moves it.
++  DenseMap<uint64_t, const Relocation *> amigaThunkBranches;
++  if (ctx.arg.emulation == "amigaos" && !ctx.arg.relocatable)
++    for (const Relocation &rel : sec->relocs()) {
++      if (!is_contained({R_PPC_REL24, R_PPC_LOCAL24PC, R_PPC_PLTREL24},
++                        rel.type))
++        continue;
++      const auto *def = dyn_cast<Defined>(rel.sym);
++      if (def && def->section && def->section->kind() == SectionBase::Synthetic &&
++          def->section->name == ".text.thunk")
++        amigaThunkBranches.try_emplace(rel.offset, &rel);
++    }
++
+   for (const Relocation &rel : rels) {
+     RelType type = rel.type;
+     const ObjFile<ELFT> *file = getFile<ELFT>();
+@@ -488,6 +502,16 @@
+     // Output section VA is zero for -r, so r_offset is an offset within the
+     // section, but for --emit-relocs it is a virtual address.
+     p->r_offset = sec->getVA(rel.offset);
++    if (!amigaThunkBranches.empty())
++      if (const Relocation *branch = amigaThunkBranches.lookup(rel.offset);
++          branch && branch->type == type) {
++        p->setSymbolAndType(ctx.in.symTab->getSymbolIndex(*branch->sym),
++                            R_PPC_REL24, false);
++        if (RelTy::HasAddend)
++          p->r_addend = branch->addend;
++        continue;
++      }
++
+     p->setSymbolAndType(ctx.in.symTab->getSymbolIndex(sym), type,
+                         ctx.arg.isMips64EL);
+ 
+--- a/lld/test/ELF/ppc32-amigaos-long-branch.s
++++ b/lld/test/ELF/ppc32-amigaos-long-branch.s
+@@ -2,6 +2,10 @@
+ # RUN: llvm-mc -filetype=obj -triple=powerpc-unknown-amigaos4 %s -o %t.o
+ # RUN: ld.lld -m amigaos -q --section-start=.text=0x1001000 --section-start=.far=0x4000000 %t.o -o %t
+ # RUN: llvm-objdump -d --no-show-raw-insn %t | FileCheck %s
++
++# RUN: llvm-readelf -rW %t | FileCheck %s --check-prefix=RELOC
++
++# RELOC: 01001000 {{.*}} R_PPC_REL24 {{.*}} __LongThunk_far + 0
+ 
+ # CHECK-LABEL: <_start>:
+ # CHECK-NEXT: bl {{.*}} <__LongThunk_far>

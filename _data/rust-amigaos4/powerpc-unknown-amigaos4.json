@@ -1,0 +1,23 @@
+{
+  "arch": "powerpc",
+  "data-layout": "E-m:e-p:32:32-Fn32-i64:64-n32",
+  "llvm-target": "powerpc-unknown-amigaos4",
+  "target-endian": "big",
+  "target-pointer-width": 32,
+  "os": "amigaos",
+  "max-atomic-width": 32,
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "singlethread": true,
+  "linker-flavor": "unix-cc",
+  "linker": "clang",
+  "pre-link-args": {
+    "unix-cc": ["--target=powerpc-unknown-amigaos4", "-fuse-ld=lld"]
+  },
+  "late-link-args": {
+    "unix-cc": ["-Wl,-Bstatic"]
+  },
+  "eh-frame-header": false,
+  "emit-debug-gdb-scripts": false,
+  "no-default-libraries": false
+}

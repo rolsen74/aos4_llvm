@@ -1,0 +1,419 @@
+--- a/clang/lib/Driver/ToolChains/AmigaOS4.cpp
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.cpp
+@@ -70,6 +70,9 @@
+     const bool Dynamic = Args.hasFlag(options::OPT_dynamic, options::OPT_static,
+                                       false);
+     const bool Threaded = Args.hasArg(options::OPT_pthread);
++    const bool LinkCXX = TC.ShouldLinkCXXStdlib(Args);
++    const bool SharedCXX = LinkCXX && (Shared || Dynamic) &&
++                           !Args.hasArg(options::OPT_static_libstdcxx);
+     const bool NoStdLib = Args.hasArg(options::OPT_nostdlib);
+     const bool StartFiles =
+         !Relocatable && !NoStdLib && !Args.hasArg(options::OPT_nostartfiles);
+@@ -80,16 +83,29 @@
+       return;
+     }
+ 
++    bool IsLLD = false;
++    const char *Exec = Args.MakeArgString(TC.GetLinkerPath(&IsLLD));
+     ArgStringList CmdArgs{"-m", "amigaos"};
+     if (!Relocatable) {
+       CmdArgs.append({"--defsym", "__amigaos4__=1"});
+       if (!Shared && !Dynamic)
+         CmdArgs.push_back("-Bstatic");
+-      CmdArgs.append({"-q", "-d"});
+-      if (Shared)
+-        CmdArgs.append({"-shared", "-dy", "--defsym", "__dynld_version__=1"});
+-      else if (Dynamic)
+-        CmdArgs.append({"-dy", "-use-dynld"});
++      CmdArgs.push_back("-q");
++      if (!IsLLD)
++        CmdArgs.push_back("-d");
++      if (Shared) {
++        CmdArgs.push_back("-shared");
++        if (!IsLLD)
++          CmdArgs.push_back("-dy");
++        CmdArgs.append({"--defsym", "__dynld_version__=1"});
++      } else if (Dynamic) {
++        if (IsLLD)
++          CmdArgs.append({"--dynamic-linker", "/usr/lib/ld.so.1"});
++        else
++          CmdArgs.append({"-dy", "-use-dynld"});
++      }
++      if (IsLLD && (Shared || Dynamic))
++        CmdArgs.append({"--disable-new-dtags", "-z", "norelro"});
+     }
+     Args.addAllArgs(CmdArgs, {options::OPT_r, options::OPT_s, options::OPT_T,
+                               options::OPT_u});
+@@ -118,11 +134,10 @@
+     AddLinkerInputs(TC, Inputs, Args, CmdArgs, JA);
+     if (!Relocatable && !NoStdLib && !Args.hasArg(options::OPT_nodefaultlibs)) {
+       CmdArgs.push_back("--start-group");
+-      if (TC.ShouldLinkCXXStdlib(Args)) {
+-        CmdArgs.push_back(Threaded ? "-l:gthr-amigaos-native.o"
+-                                   : "-l:gthr-amigaos-single.o");
+-        const bool StaticCXX = (Shared || Dynamic) &&
+-                               Args.hasArg(options::OPT_static_libstdcxx);
++      if (LinkCXX) {
++        CmdArgs.push_back(Threaded || SharedCXX ? "-l:gthr-amigaos-native.o"
++                                                : "-l:gthr-amigaos-single.o");
++        const bool StaticCXX = (Shared || Dynamic) && !SharedCXX;
+         if (StaticCXX)
+           CmdArgs.push_back("-Bstatic");
+         TC.AddCXXStdlibLibArgs(Args, CmdArgs);
+@@ -130,8 +145,12 @@
+           CmdArgs.push_back("-Bdynamic");
+         CmdArgs.push_back("-lm");
+       }
+-      CmdArgs.push_back("-lgcc");
+-      if (!Shared && !Dynamic)
++      if ((Shared || Dynamic) &&
++          (!LinkCXX || Args.hasArg(options::OPT_static_libgcc)))
++        CmdArgs.push_back("-l:libgcc.a");
++      else
++        CmdArgs.push_back("-lgcc");
++      if ((!Shared && !Dynamic) || Args.hasArg(options::OPT_static_libgcc))
+         CmdArgs.push_back("-lgcc_eh");
+       if (Threaded)
+         CmdArgs.push_back("-lpthread");
+@@ -142,7 +161,6 @@
+     if (StartFiles)
+       AddStartFile(Shared ? "shcrtend.o" : "crtend.o");
+ 
+-    const char *Exec = Args.MakeArgString(TC.GetLinkerPath());
+     C.addCommand(std::make_unique<Command>(JA, *this,
+                                            ResponseFileSupport::AtFileCurCP(),
+                                            Exec, CmdArgs, Inputs, Output));
+--- a/lld/ELF/Arch/PPC.cpp
++++ b/lld/ELF/Arch/PPC.cpp
+@@ -189,6 +189,11 @@
+ 
+   defaultMaxPageSize = 65536;
+   defaultImageBase = 0x10000000;
++  if (ctx.arg.emulation == "amigaos") {
++    defaultImageBase = 0x01000000;
++    pltHeaderSize = 72;
++    pltEntrySize = 8;
++  }
+ 
+   write32(ctx, trapInstr.data(), 0x7fe00008);
+ }
+@@ -222,8 +227,11 @@
+                      uint64_t branchAddr, const Symbol &s, int64_t a) const {
+   if (type != R_PPC_LOCAL24PC && type != R_PPC_REL24 && type != R_PPC_PLTREL24)
+     return false;
+-  if (s.isInPlt(ctx))
++  if (s.isInPlt(ctx)) {
++    if (ctx.arg.emulation == "amigaos" && !s.isInIplt)
++      return !PPC::inBranchRange(type, branchAddr, s.getPltVA(ctx));
+     return true;
++  }
+   if (s.isUndefWeak())
+     return false;
+   return !PPC::inBranchRange(type, branchAddr, s.getVA(ctx, a));
+--- a/lld/ELF/Driver.cpp
++++ b/lld/ELF/Driver.cpp
+@@ -161,7 +161,8 @@
+           .Cases({"elf32btsmip", "elf32btsmipn32"}, {ELF32BEKind, EM_MIPS})
+           .Cases({"elf32ltsmip", "elf32ltsmipn32"}, {ELF32LEKind, EM_MIPS})
+           .Case("elf32lriscv", {ELF32LEKind, EM_RISCV})
+-          .Cases({"elf32ppc", "elf32ppclinux"}, {ELF32BEKind, EM_PPC})
++          .Cases({"amigaos", "elf32ppc", "elf32ppclinux"},
++                 {ELF32BEKind, EM_PPC})
+           .Cases({"elf32lppc", "elf32lppclinux"}, {ELF32LEKind, EM_PPC})
+           .Case("elf32loongarch", {ELF32LEKind, EM_LOONGARCH})
+           .Case("elf64btsmip", {ELF64BEKind, EM_MIPS})
+@@ -2074,7 +2075,7 @@
+       args.hasFlag(OPT_pcrel_optimize, OPT_no_pcrel_optimize, m == EM_PPC64);
+ 
+   if (!args.hasArg(OPT_hash_style)) {
+-    if (ctx.arg.emachine == EM_MIPS)
++    if (ctx.arg.emachine == EM_MIPS || ctx.arg.emulation == "amigaos")
+       ctx.arg.sysvHash = true;
+     else
+       ctx.arg.sysvHash = ctx.arg.gnuHash = true;
+--- a/lld/ELF/InputFiles.cpp
++++ b/lld/ELF/InputFiles.cpp
+@@ -1662,6 +1662,10 @@
+     // symbol, that's a violation of the spec.
+     StringRef name = CHECK2(sym.getName(stringTable), this);
+     if (sym.getBinding() == STB_LOCAL) {
++      // Older AmigaOS SDK shared libraries put linker-generated local
++      // symbols after sh_info.
++      if (ctx.arg.emulation == "amigaos")
++        continue;
+       Err(ctx) << this << ": invalid local symbol '" << name
+                << "' in global part of symbol table";
+       continue;
+--- a/lld/ELF/Relocations.cpp
++++ b/lld/ELF/Relocations.cpp
+@@ -305,7 +305,7 @@
+ 
+   // See if this symbol is in a read-only segment. If so, preserve the symbol's
+   // memory protection by reserving space in the .bss.rel.ro section.
+-  bool isRO = isReadOnly<ELFT>(ss);
++  bool isRO = ctx.arg.emulation != "amigaos" && isReadOnly<ELFT>(ss);
+   BssSection *sec = make<BssSection>(ctx, isRO ? ".bss.rel.ro" : ".bss",
+                                      symSize, ss.alignment);
+   OutputSection *osec = (isRO ? ctx.in.bssRelRo : ctx.in.bss)->getParent();
+@@ -679,7 +679,10 @@
+   // PPC32 .got2 is similar but cannot be fixed. Multiple .got2 is infeasible
+   // because .LC0-.LTOC is not representable if the two labels are in different
+   // .got2
+-  if (sym.discardedSecIdx != 0 && (sec->name == ".got2" || sec->name == ".toc"))
++  // The AmigaOS SDK also emits relocatable pointers in .fixup.
++  if (sym.discardedSecIdx != 0 &&
++      (sec->name == ".got2" || sec->name == ".toc" ||
++       (ctx.arg.emulation == "amigaos" && sec->name == ".fixup")))
+     return false;
+ 
+   bool isWarning =
+@@ -991,7 +994,11 @@
+   bool canWrite = (sec->flags & SHF_WRITE) ||
+                   !(ctx.arg.zText ||
+                     (isa<EhInputSection>(sec) && ctx.arg.emachine != EM_MIPS));
+-  if (canWrite) {
++  // AmigaOS executables use copy relocations for direct references to
++  // imported data, including pointer slots in writable sections.
++  bool AmigaCopy = ctx.arg.emulation == "amigaos" && !ctx.arg.shared &&
++                   expr == R_ABS && sym.isShared() && sym.isObject();
++  if (canWrite && !AmigaCopy) {
+     RelType rel = ctx.target->getDynRel(type);
+     if (oneof<R_GOT, RE_LOONGARCH_GOT>(expr) ||
+         ((rel == ctx.target->symbolicRel ||
+@@ -1305,9 +1312,21 @@
+       else
+         addGotEntry(ctx, sym);
+     }
+-    if (flags & NEEDS_PLT)
+-      addPltEntry(ctx, *ctx.in.plt, *ctx.in.gotPlt, *ctx.in.relaPlt,
+-                  ctx.target->pltRel, sym);
++    if (flags & NEEDS_PLT) {
++      if (ctx.arg.emulation == "amigaos") {
++        ctx.in.plt->addEntry(sym);
++        size_t Offset = ctx.in.plt->headerSize +
++                        sym.getPltIdx(ctx) * ctx.target->pltEntrySize;
++        if (sym.getPltIdx(ctx) >= 32768)
++          Err(ctx) << "AmigaOS PLT exceeds 32768 entries";
++        ctx.in.relaPlt->addReloc(
++            {ctx.target->pltRel, ctx.in.plt.get(), Offset, true, sym, 0,
++             R_ADDEND});
++      } else {
++        addPltEntry(ctx, *ctx.in.plt, *ctx.in.gotPlt, *ctx.in.relaPlt,
++                    ctx.target->pltRel, sym);
++      }
++    }
+     if (flags & NEEDS_COPY) {
+       if (sym.isObject()) {
+         invokeELFT(addCopyRelSymbol, ctx, cast<SharedSymbol>(sym));
+@@ -1322,7 +1341,7 @@
+                                  ctx.target->pltEntrySize * sym.getPltIdx(ctx),
+                              0);
+           sym.setFlags(NEEDS_COPY);
+-          if (ctx.arg.emachine == EM_PPC) {
++          if (ctx.arg.emachine == EM_PPC && ctx.arg.emulation != "amigaos") {
+             // PPC32 canonical PLT entries are at the beginning of .glink
+             cast<Defined>(sym).value = ctx.in.plt->headerSize;
+             ctx.in.plt->headerSize += 16;
+--- a/lld/ELF/SyntheticSections.cpp
++++ b/lld/ELF/SyntheticSections.cpp
+@@ -1022,7 +1022,7 @@
+ GotPltSection::GotPltSection(Ctx &ctx)
+     : SyntheticSection(ctx, ".got.plt", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE,
+                        ctx.target->gotEntrySize) {
+-  if (ctx.arg.emachine == EM_PPC) {
++  if (ctx.arg.emachine == EM_PPC && ctx.arg.emulation != "amigaos") {
+     name = ".plt";
+   } else if (ctx.arg.emachine == EM_PPC64) {
+     type = SHT_NOBITS;
+@@ -1158,7 +1158,8 @@
+ // DT_RELASZ is the total size of the included sections.
+ static uint64_t addRelaSz(Ctx &ctx, const RelocationBaseSection &relaDyn) {
+   size_t size = relaDyn.getSize();
+-  if (ctx.in.relaPlt->getParent() == relaDyn.getParent())
++  if (ctx.in.relaPlt->getParent() == relaDyn.getParent() ||
++      (ctx.arg.emulation == "amigaos" && !ctx.script->hasSectionsCommand))
+     size += ctx.in.relaPlt->getSize();
+   return size;
+ }
+@@ -1246,6 +1247,8 @@
+   if (!ctx.arg.shared && !ctx.arg.relocatable && !ctx.arg.zRodynamic)
+     addInt(DT_DEBUG, 0);
+ 
++  // The AmigaOS loader expects DT_RELA to cover the PLT relocation range,
++  // even when there are no other dynamic relocations.
+   if (ctx.in.relaDyn->isNeeded()) {
+     addInSec(ctx.in.relaDyn->dynamicTag, *ctx.in.relaDyn);
+     entries.emplace_back(ctx.in.relaDyn->sizeDynamicTag,
+@@ -1258,11 +1261,17 @@
+     // MIPS dynamic loader does not support RELCOUNT tag.
+     // The problem is in the tight relation between dynamic
+     // relocations and GOT. So do not emit this tag on MIPS.
+-    if (ctx.arg.emachine != EM_MIPS) {
++    if (ctx.arg.emachine != EM_MIPS && ctx.arg.emulation != "amigaos") {
+       size_t numRelativeRels = ctx.in.relaDyn->getRelativeRelocCount();
+       if (ctx.arg.zCombreloc && numRelativeRels)
+         addInt(isRela ? DT_RELACOUNT : DT_RELCOUNT, numRelativeRels);
+     }
++  }
++  if (ctx.arg.emulation == "amigaos" && !ctx.in.relaDyn->isNeeded() &&
++      ctx.in.relaPlt->isNeeded()) {
++    addInSec(DT_RELA, *ctx.in.relaPlt);
++    entries.emplace_back(DT_RELASZ, addPltRelSz(ctx));
++    addInt(DT_RELAENT, sizeof(Elf_Rela));
+   }
+   if (ctx.in.relrDyn && ctx.in.relrDyn->getParent() &&
+       !ctx.in.relrDyn->relocs.empty()) {
+@@ -1285,6 +1294,11 @@
+     switch (ctx.arg.emachine) {
+     case EM_MIPS:
+       addInSec(DT_MIPS_PLTGOT, *ctx.in.gotPlt);
++      break;
++    case EM_PPC:
++      addInSec(DT_PLTGOT, ctx.arg.emulation == "amigaos"
++                              ? static_cast<const InputSection &>(*ctx.in.plt)
++                              : static_cast<const InputSection &>(*ctx.in.gotPlt));
+       break;
+     case EM_S390:
+       addInSec(DT_PLTGOT, *ctx.in.got);
+@@ -1405,7 +1419,7 @@
+ 
+   // DT_PPC_GOT indicates to glibc Secure PLT is used. If DT_PPC_GOT is absent,
+   // glibc assumes the old-style BSS PLT layout which we don't support.
+-  if (ctx.arg.emachine == EM_PPC)
++  if (ctx.arg.emachine == EM_PPC && ctx.arg.emulation != "amigaos")
+     addInSec(DT_PPC_GOT, *ctx.in.got);
+ 
+   // Glink dynamic tag is required by the V2 abi if the plt section isn't empty.
+@@ -1418,6 +1432,11 @@
+ 
+   if (ctx.arg.emachine == EM_PPC64)
+     addInt(DT_PPC64_OPT, ctx.target->ppc64DynamicSectionOpt);
++
++  // The AmigaOS loader requires the dynamic ABI version tag.
++  constexpr int32_t DT_AMIGAOS_DYNVERSION = 0x6000000e;
++  if (ctx.arg.emulation == "amigaos")
++    addInt(DT_AMIGAOS_DYNVERSION, 2);
+ 
+   addInt(DT_NULL, 0);
+   return entries;
+@@ -1521,9 +1540,14 @@
+   else
+     getParent()->link = 0;
+ 
+-  if (ctx.in.relaPlt.get() == this && ctx.in.gotPlt->getParent()) {
+-    getParent()->flags |= ELF::SHF_INFO_LINK;
+-    getParent()->info = ctx.in.gotPlt->getParent()->sectionIndex;
++  if (ctx.in.relaPlt.get() == this) {
++    const OutputSection *Target = ctx.arg.emulation == "amigaos"
++                                      ? ctx.in.plt->getParent()
++                                      : ctx.in.gotPlt->getParent();
++    if (Target) {
++      getParent()->flags |= ELF::SHF_INFO_LINK;
++      getParent()->info = Target->sectionIndex;
++    }
+   }
+ }
+ 
+@@ -2110,7 +2134,11 @@
+     } else {
+       const uint32_t shndx = getSymSectionIndex(sym);
+       eSym->st_shndx = shndx;
+-      eSym->st_value = sym->getVA(ctx);
++      if (ctx.arg.emulation == "amigaos" && !ctx.arg.shared &&
++          shndx == SHN_UNDEF && sym->isInPlt(ctx))
++        eSym->st_value = sym->getPltVA(ctx);
++      else
++        eSym->st_value = sym->getVA(ctx);
+       // Copy symbol size if it is a defined symbol. st_size is not
+       // significant for undefined symbols, so whether copying it or not is up
+       // to us if that's the case. We'll leave it as zero because by not
+@@ -2381,6 +2409,8 @@
+     : SyntheticSection(ctx, ".plt", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR,
+                        16),
+       headerSize(ctx.target->pltHeaderSize) {
++  if (ctx.arg.emulation == "amigaos")
++    type = SHT_NOBITS;
+   // On AArch64, PLT entries only do loads from the .got.plt section, so the
+   // .plt section can be marked with the SHF_AARCH64_PURECODE section flag.
+   if (ctx.arg.emachine == EM_AARCH64)
+@@ -2405,6 +2435,8 @@
+ }
+ 
+ void PltSection::writeTo(uint8_t *buf) {
++  if (type == SHT_NOBITS)
++    return;
+   // At beginning of PLT, we have code to call the dynamic
+   // linker to resolve dynsyms at runtime. Write such code.
+   ctx.target->writePltHeader(buf);
+@@ -2423,6 +2455,9 @@
+ }
+ 
+ size_t PltSection::getSize() const {
++  if (ctx.arg.emulation == "amigaos")
++    // Each 8-byte branch slot has a corresponding 4-byte lookup entry.
++    return headerSize + entries.size() * 12;
+   return headerSize + entries.size() * ctx.target->pltEntrySize;
+ }
+ 
+@@ -4540,7 +4575,7 @@
+       /*threadCount=*/1);
+   add(*ctx.in.relaPlt);
+ 
+-  if (ctx.arg.emachine == EM_PPC)
++  if (ctx.arg.emachine == EM_PPC && ctx.arg.emulation != "amigaos")
+     ctx.in.plt = std::make_unique<PPC32GlinkSection>(ctx);
+   else
+     ctx.in.plt = std::make_unique<PltSection>(ctx);
+--- a/lld/ELF/Thunks.cpp
++++ b/lld/ELF/Thunks.cpp
+@@ -1383,7 +1383,9 @@
+ void PPC32LongThunk::writeTo(uint8_t *buf) {
+   auto ha = [](uint32_t v) -> uint16_t { return (v + 0x8000) >> 16; };
+   auto lo = [](uint32_t v) -> uint16_t { return v; };
+-  uint32_t d = destination.getVA(ctx, addend);
++  uint32_t d = ctx.arg.emulation == "amigaos" && destination.isInPlt(ctx)
++                   ? destination.getPltVA(ctx)
++                   : destination.getVA(ctx, addend);
+   if (ctx.arg.isPic) {
+     uint32_t off = d - (getThunkTargetSym()->getVA(ctx) + 8);
+     write32(ctx, buf + 0, 0x7c0802a6);            // mflr r12,0
+@@ -1772,7 +1774,7 @@
+   assert((rel.type == R_PPC_LOCAL24PC || rel.type == R_PPC_REL24 ||
+           rel.type == R_PPC_PLTREL24) &&
+          "unexpected relocation type for thunk");
+-  if (s.isInPlt(ctx))
++  if (s.isInPlt(ctx) && (ctx.arg.emulation != "amigaos" || s.isInIplt))
+     return std::make_unique<PPC32PltCallStub>(ctx, isec, rel, s);
+   return std::make_unique<PPC32LongThunk>(ctx, s, rel.addend);
+ }
+--- a/lld/ELF/Writer.cpp
++++ b/lld/ELF/Writer.cpp
+@@ -168,7 +168,8 @@
+   } else if (ctx.arg.emachine == EM_PPC) {
+     // glibc *crt1.o has a undefined reference to _SDA_BASE_. Since we don't
+     // support Small Data Area, define it arbitrarily as 0.
+-    addOptionalRegular(ctx, "_SDA_BASE_", nullptr, 0, STV_HIDDEN);
++    if (ctx.arg.emulation != "amigaos")
++      addOptionalRegular(ctx, "_SDA_BASE_", nullptr, 0, STV_HIDDEN);
+   } else if (ctx.arg.emachine == EM_PPC64) {
+     addPPC64SaveRestore(ctx);
+   }
+@@ -1815,6 +1816,17 @@
+ 
+     // Define __rel[a]_iplt_{start,end} symbols if needed.
+     addRelIpltSymbols();
++
++    if (ctx.arg.emulation == "amigaos") {
++      OutputSection *Data = findSection(ctx, ".data");
++      OutputSection *SmallData = findSection(ctx, ".sdata");
++      if (!SmallData)
++        SmallData = findSection(ctx, ".sbss");
++      if (!SmallData)
++        SmallData = Data;
++      addOptionalRegular(ctx, "_DATA_BASE_", Data, 0, STV_DEFAULT);
++      addOptionalRegular(ctx, "_SDA_BASE_", SmallData, 0x8000, STV_DEFAULT);
++    }
+ 
+     // RISC-V's gp can address +/- 2 KiB, set it to .sdata + 0x800. This symbol
+     // should only be defined in an executable. If .sdata does not exist, its

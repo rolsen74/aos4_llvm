@@ -1,0 +1,114 @@
+--- a/clang/lib/Basic/Targets/PPC.h
++++ b/clang/lib/Basic/Targets/PPC.h
+@@ -449,7 +449,6 @@
+     WIntType = UnsignedInt;
+     LongDoubleWidth = LongDoubleAlign = 64;
+     LongDoubleFormat = &llvm::APFloat::IEEEdouble();
+-    TLSSupported = false;
+   }
+ 
+   CallingConvCheckResult checkCallingConvention(CallingConv CC) const override {
+--- a/clang/lib/CodeGen/ItaniumCXXABI.cpp
++++ b/clang/lib/CodeGen/ItaniumCXXABI.cpp
+@@ -2976,6 +2976,16 @@
+       CGF.CGM.CreateRuntimeVariable(CGF.Int8Ty, "__dso_handle");
+   auto *GV = cast<llvm::GlobalValue>(handle->stripPointerCasts());
+   GV->setVisibility(llvm::GlobalValue::HiddenVisibility);
++
++  // The Amiga SDK start files do not provide __dso_handle. The thread
++  // destructor runtime uses its address to identify the owning image.
++  const llvm::Triple &Triple = CGF.CGM.getTriple();
++  if (TLS && Triple.isOSAmigaOS4())
++    if (auto *Handle = dyn_cast<llvm::GlobalVariable>(GV);
++        Handle && Handle->isDeclaration()) {
++      Handle->setLinkage(llvm::GlobalValue::WeakODRLinkage);
++      Handle->setInitializer(llvm::Constant::getNullValue(Handle->getValueType()));
++    }
+ 
+   // extern "C" int __cxa_atexit(void (*f)(void *), void *p, void *d);
+   llvm::Type *paramTys[] = {dtorTy, AddrPtrTy, handle->getType()};
+--- a/clang/lib/Driver/ToolChains/AmigaOS4.cpp
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.cpp
+@@ -148,13 +148,17 @@
+         if (StaticCXX)
+           CmdArgs.push_back("-Bdynamic");
+         CmdArgs.push_back("-lm");
++      } else {
++        CmdArgs.push_back(Threaded ? "-lgthr-amigaos-native"
++                                   : "-lgthr-amigaos-single");
+       }
+       if ((Shared || Dynamic) &&
+           (!LinkCXX || Args.hasArg(options::OPT_static_libgcc)))
+         CmdArgs.push_back("-l:libgcc.a");
+       else
+         CmdArgs.push_back("-lgcc");
+-      if ((!Shared && !Dynamic) || Args.hasArg(options::OPT_static_libgcc))
++      if ((!Shared && !Dynamic) || !LinkCXX ||
++          Args.hasArg(options::OPT_static_libgcc))
+         CmdArgs.push_back("-lgcc_eh");
+       if (Threaded)
+         CmdArgs.push_back("-lpthread");
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -7022,7 +7022,8 @@
+                   options::OPT_fno_raw_string_literals);
+ 
+   if (Args.hasFlag(options::OPT_femulated_tls, options::OPT_fno_emulated_tls,
+-                   Triple.hasDefaultEmulatedTLS()))
++                   Triple.hasDefaultEmulatedTLS() ||
++                       Triple.isOSAmigaOS4()))
+     CmdArgs.push_back("-femulated-tls");
+ 
+   Args.addOptInFlag(CmdArgs, options::OPT_fcheck_new,
+--- /dev/null
++++ b/clang/test/CodeGen/amigaos-emutls.c
+@@ -0,0 +1,11 @@
++// REQUIRES: powerpc-registered-target
++// RUN: %clang --target=powerpc-unknown-amigaos4 -c %s -o %t.o
++// RUN: llvm-nm %t.o | FileCheck %s --check-prefix=PPC
++
++// M68K-DAG: U ___emutls_get_address
++// M68K-DAG: D ___emutls_v.counter
++// PPC-DAG: U __emutls_get_address
++// PPC-DAG: D __emutls_v.counter
++
++_Thread_local int counter = 36;
++int next(void) { return ++counter; }
+--- a/clang/test/Driver/amigaos4-linking.c
++++ b/clang/test/Driver/amigaos4-linking.c
+@@ -6,19 +6,19 @@
+ // CXX: "-internal-isystem" "{{.*}}amiga-sdk/clib4/include/c++"
+ // CXX-SAME: "-internal-isystem" "{{.*}}amiga-sdk/clib4/include/c++/ppc-amigaos/clib4"
+ // CXX-SAME: "-fno-use-cxa-atexit"
+-// CXX: "--start-group" "-l:gthr-amigaos-single.o" "-lstdc++" "-lm" "-lgcc" "-lgcc_eh" "-lc" "--end-group"
++// CXX: "--start-group" "-l:clang-dso-dtors.o" "-l:gthr-amigaos-single.o" "-lstdc++" "-lm" "-lgcc" "-lgcc_eh" "-lc" "--end-group"
+ 
+ // NOCXX-NOT: clib4/include/c++
+ // NOCXX-NOT: "-lstdc++"
+-// NOCXX-NOT: gthr-amigaos
+-// NOCXX: "--start-group" "-lgcc" "-lgcc_eh" "-lc" "--end-group"
++// NOCXX-NOT: gthr-amigaos-single.o
++// NOCXX: "--start-group" "-lgthr-amigaos-single" "-lgcc" "-lgcc_eh" "-lc" "--end-group"
+ 
+ // SHARED: "-shared" "-dy" "--defsym" "__dynld_version__=1"
+ // SHARED-SAME: "{{.*}}/shcrtbegin.o"
+-// SHARED-SAME: "--start-group" "-lgcc" "-lc" "--end-group"
++// SHARED-SAME: "--start-group" "-lgthr-amigaos-single" "-l:libgcc.a" "-lgcc_eh" "-lc" "--end-group"
+ // SHARED-SAME: "{{.*}}/shcrtend.o"
+ // SHARED-NOT: crt0.o
+ 
+ // DYNAMIC: "-dy" "-use-dynld"
+ // DYNAMIC-SAME: "{{.*}}/crtbegin.o" "{{.*}}/crt0.o"
+-// DYNAMIC-SAME: "--start-group" "-lgcc" "-lc" "--end-group"
++// DYNAMIC-SAME: "--start-group" "-lgthr-amigaos-single" "-l:libgcc.a" "-lgcc_eh" "-lc" "--end-group"
+--- a/clang/test/Driver/amigaos4.c
++++ b/clang/test/Driver/amigaos4.c
+@@ -10,7 +10,7 @@
+ // CHECK-SAME: "-internal-isystem" "{{.*}}amiga-sdk/clib4/include"
+ // CHECK-SAME: "-internal-isystem" "{{.*}}amiga-sdk/include/include_h"
+ // CHECK: "{{.*}}ppc-amigaos-ld{{(.exe)?}}" "-m" "amigaos" "--defsym" "__amigaos4__=1" "-Bstatic" "-q" "-d"
+-// CHECK-SAME: "{{.*}}amiga-sdk/clib4/lib/crtbegin.o" "{{.*}}amiga-sdk/clib4/lib/crt0.o" "{{.*}}.o" "--start-group" "-lgcc" "-lgcc_eh" "-lc" "--end-group" "{{.*}}amiga-sdk/clib4/lib/crtend.o"
++// CHECK-SAME: "{{.*}}amiga-sdk/clib4/lib/crtbegin.o" "{{.*}}amiga-sdk/clib4/lib/crt0.o" "{{.*}}.o" "--start-group" "-lgthr-amigaos-single" "-lgcc" "-lgcc_eh" "-lc" "--end-group" "{{.*}}amiga-sdk/clib4/lib/crtend.o"
+ 
+ // AS: "{{.*}}ppc-amigaos-as{{(.exe)?}}" "-mppc" "-many" "-mbig"
+ 

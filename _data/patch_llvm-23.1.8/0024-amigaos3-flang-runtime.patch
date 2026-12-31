@@ -1,0 +1,36 @@
+--- a/flang-rt/lib/runtime/execute.cpp
++++ b/flang-rt/lib/runtime/execute.cpp
+@@ -16,12 +16,11 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <errno.h>
+-#include <future>
+ #include <limits>
+ 
+ #ifdef _WIN32
+ #include "flang/Common/windows-include.h"
+-#else
++#elif !defined(__amigaos3__)
+ #include <signal.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+@@ -117,8 +116,8 @@
+       CheckAndCopyCharsToDescriptor(cmdmsg, "Command not found.");
+     }
+   }
+-#elif defined(__amigaos4__)
+-  // clib4 returns the AmigaDOS command status directly.
++#elif defined(__amigaos3__) || defined(__amigaos4__)
++  // Amiga clib2 and clib4 return the AmigaDOS command status directly.
+ #else
+ 
+ #if defined(WIFSIGNALED) && defined(WTERMSIG)
+@@ -269,7 +268,7 @@
+       }
+     }
+     FreeMemory(wcmd);
+-#elif defined(__amigaos4__)
++#elif defined(__amigaos3__) || defined(__amigaos4__)
+     constexpr char msg[]{"Asynchronous command execution is unavailable"};
+     if (!cmdstat) {
+       terminator.Crash(msg);

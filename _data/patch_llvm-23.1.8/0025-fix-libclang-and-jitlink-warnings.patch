@@ -1,0 +1,85 @@
+--- a/clang/include/clang-c/Index.h
++++ b/clang/include/clang-c/Index.h
+@@ -34,7 +34,7 @@
+  * compatible, thus CINDEX_VERSION_MAJOR is expected to remain stable.
+  */
+ #define CINDEX_VERSION_MAJOR 0
+-#define CINDEX_VERSION_MINOR 64
++#define CINDEX_VERSION_MINOR 65
+ 
+ #define CINDEX_VERSION_ENCODE(major, minor) (((major) * 10000) + ((minor) * 1))
+ 
+@@ -3088,6 +3088,7 @@
+   CXCallingConv_RISCVVLSCall_16384 = 31,
+   CXCallingConv_RISCVVLSCall_32768 = 32,
+   CXCallingConv_RISCVVLSCall_65536 = 33,
++  CXCallingConv_PPCAmigaOS4LinearVarargs = 34,
+ 
+   CXCallingConv_Invalid = 100,
+   CXCallingConv_Unexposed = 200
+--- a/clang/tools/libclang/CXType.cpp
++++ b/clang/tools/libclang/CXType.cpp
+@@ -730,6 +730,7 @@
+       TCALLINGCONV(RISCVVLSCall_16384);
+       TCALLINGCONV(RISCVVLSCall_32768);
+       TCALLINGCONV(RISCVVLSCall_65536);
++      TCALLINGCONV(PPCAmigaOS4LinearVarargs);
+     case CC_SpirFunction: return CXCallingConv_Unexposed;
+     case CC_DeviceKernel:
+       return CXCallingConv_Unexposed;
+--- a/llvm/include/llvm/ExecutionEngine/Orc/WaitingOnGraphOpReplay.h
++++ b/llvm/include/llvm/ExecutionEngine/Orc/WaitingOnGraphOpReplay.h
+@@ -314,13 +314,10 @@
+ 
+   class Parser : public Replay::OpParser {
+   public:
+-    using ParseResult = typename Replay::OpParser::ParseResult;
+-    using SuperNode = typename Replay::SuperNode;
+-    using ContainerElementsMap = typename Replay::ContainerElementsMap;
+-
+     /// Parse the next operation from Input into CurrentOp.
+     /// Sets IsEnd on "end" keyword. Returns Error on parse failure.
+-    Expected<ParseResult> parseNext(StringRef Input) override {
++    Expected<typename Replay::OpParser::ParseResult>
++    parseNext(StringRef Input) override {
+       auto Line = getNextLine(Input);
+ 
+       if (Line.empty())
+@@ -361,9 +358,9 @@
+       return Line;
+     }
+ 
+-    static Expected<std::vector<std::unique_ptr<SuperNode>>>
++    static Expected<std::vector<std::unique_ptr<typename Replay::SuperNode>>>
+     parseSuperNodes(StringRef &Input, size_t NumSNs) {
+-      std::vector<std::unique_ptr<SuperNode>> SNs;
++      std::vector<std::unique_ptr<typename Replay::SuperNode>> SNs;
+       for (size_t I = 0; I != NumSNs; ++I) {
+         // Parse "sn <index>"
+         StringRef Line = getNextLine(Input);
+@@ -378,13 +375,13 @@
+         if (!Deps)
+           return Deps.takeError();
+ 
+-        SNs.push_back(
+-            std::make_unique<SuperNode>(std::move(*Defs), std::move(*Deps)));
++        SNs.push_back(std::make_unique<typename Replay::SuperNode>(
++            std::move(*Defs), std::move(*Deps)));
+       }
+       return std::move(SNs);
+     }
+ 
+-    static Expected<ContainerElementsMap>
++    static Expected<typename Replay::ContainerElementsMap>
+     parseContainerElementsMap(StringRef ArgName, StringRef &Input) {
+       // Parse "defs <count>"
+       auto Line = getNextLine(Input);
+@@ -396,7 +393,7 @@
+         return make_error<StringError>("expected " + ArgName + " count",
+                                        inconvertibleErrorCode());
+ 
+-      ContainerElementsMap M;
++      typename Replay::ContainerElementsMap M;
+       for (size_t I = 0; I != NumContainers; ++I) {
+         Line = getNextLine(Input);
+         if (!Line.consume_front("container "))

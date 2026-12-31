@@ -1,0 +1,343 @@
+--- a/clang/lib/Driver/ToolChains/AmigaOS4.h
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.h
+@@ -10,6 +10,7 @@
+ #define LLVM_CLANG_LIB_DRIVER_TOOLCHAINS_AMIGAOS4_H
+ 
+ #include "clang/Driver/ToolChain.h"
++#include "llvm/Support/CodeGen.h"
+ #include "llvm/Support/Compiler.h"
+ 
+ namespace clang::driver::toolchains {
+@@ -25,6 +26,10 @@
+   bool hasBlocksRuntime() const override { return false; }
+   const char *getDefaultLinker() const override { return "ppc-amigaos-ld"; }
+ 
++  llvm::ExceptionHandling GetExceptionModel(
++      const llvm::opt::ArgList &Args) const override {
++    return llvm::ExceptionHandling::SjLj;
++  }
+   CXXStdlibType GetDefaultCXXStdlibType() const override {
+     return CST_Libstdcxx;
+   }
+--- a/llvm/lib/CodeGen/SjLjEHPrepare.cpp
++++ b/llvm/lib/CodeGen/SjLjEHPrepare.cpp
+@@ -236,11 +236,14 @@
+       FunctionContextTy, FuncCtx, 0, 3, "pers_fn_gep");
+   Builder.CreateStore(PersonalityFn, PersonalityFieldPtr, /*isVolatile=*/true);
+ 
+-  // LSDA address
+-  Value *LSDA = Builder.CreateCall(LSDAAddrFn, {}, "lsda_addr");
+-  Value *LSDAFieldPtr =
+-      Builder.CreateConstGEP2_32(FunctionContextTy, FuncCtx, 0, 4, "lsda_gep");
+-  Builder.CreateStore(LSDA, LSDAFieldPtr, /*isVolatile=*/true);
++  // AmigaOS PowerPC stores the LSDA in the target's dispatch setup.
++  const Triple &TT = F.getParent()->getTargetTriple();
++  if (!TT.isOSAmigaOS4() || TT.getArch() != Triple::ppc) {
++    Value *LSDA = Builder.CreateCall(LSDAAddrFn, {}, "lsda_addr");
++    Value *LSDAFieldPtr =
++        Builder.CreateConstGEP2_32(FunctionContextTy, FuncCtx, 0, 4, "lsda_gep");
++    Builder.CreateStore(LSDA, LSDAFieldPtr, /*isVolatile=*/true);
++  }
+ 
+   return FuncCtx;
+ }
+@@ -421,8 +424,13 @@
+   Builder.CreateStore(Val, FramePtr, /*isVolatile=*/true);
+ 
+   // Save the stack pointer.
+-  Value *StackPtr = Builder.CreateConstGEP2_32(doubleUnderJBufTy, JBufPtr, 0, 2,
+-                                               "jbuf_sp_gep");
++  // GCC's AmigaOS PowerPC longjmp restores the stack pointer from slot 3.
++  // Slot 2 holds the back chain, which the target saves in setup_dispatch.
++  const Triple &TT = F.getParent()->getTargetTriple();
++  const unsigned StackSlot = TT.isOSAmigaOS4() && TT.getArch() == Triple::ppc
++                                 ? 3 : 2;
++  Value *StackPtr = Builder.CreateConstGEP2_32(doubleUnderJBufTy, JBufPtr, 0,
++                                              StackSlot, "jbuf_sp_gep");
+ 
+   Val = Builder.CreateCall(StackAddrFn, {}, "sp");
+   Builder.CreateStore(Val, StackPtr, /*isVolatile=*/true);
+--- a/llvm/lib/Target/PowerPC/PPCAsmPrinter.cpp
++++ b/llvm/lib/Target/PowerPC/PPCAsmPrinter.cpp
+@@ -978,6 +978,8 @@
+     EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::BL).addExpr(OffsExpr));
+     return;
+   }
++  case PPC::EH_SjLj_DispatchClobbers:
++    return;
+   case PPC::MovePCtoLR:
+   case PPC::MovePCtoLR8: {
+     // Transform %lr = MovePCtoLR
+--- a/llvm/lib/Target/PowerPC/PPCISelDAGToDAG.cpp
++++ b/llvm/lib/Target/PowerPC/PPCISelDAGToDAG.cpp
+@@ -5529,6 +5529,14 @@
+   case PPCISD::GlobalBaseReg:
+     ReplaceNode(N, getGlobalBaseReg());
+     return;
++
++  case ISD::EH_SJLJ_SETUP_DISPATCH:
++    if (MF->getTarget().getTargetTriple().isOSAmigaOS4() && !Subtarget->isPPC64()) {
++      CurDAG->SelectNodeTo(N, PPC::EH_SjLj_SetupDispatch, MVT::Other,
++                           N->getOperand(0));
++      return;
++    }
++    break;
+ 
+   case ISD::FrameIndex:
+     selectFrameIndex(N, N);
+--- a/llvm/lib/Target/PowerPC/PPCISelLowering.cpp
++++ b/llvm/lib/Target/PowerPC/PPCISelLowering.cpp
+@@ -13658,6 +13658,153 @@
+   return BB;
+ }
+ 
++MachineBasicBlock *
++PPCTargetLowering::emitEHSjLjDispatch(MachineInstr &MI,
++                                     MachineBasicBlock *MBB) const {
++  MachineFunction &MF = *MBB->getParent();
++  MachineRegisterInfo &MRI = MF.getRegInfo();
++  const PPCInstrInfo &TII = *Subtarget.getInstrInfo();
++  const PPCRegisterInfo &TRI = *Subtarget.getRegisterInfo();
++  const DebugLoc DL = MI.getDebugLoc();
++  const int FI = MF.getFrameInfo().getFunctionContextIndex();
++
++  // Offsets into the 32-bit GCC SjLj function context. The first jump-buffer
++  // slot is the frame pointer. The runtime also restores SP and its back chain.
++  constexpr int CallSiteOffset = 4;
++  constexpr int LSDAOffset = 28;
++  constexpr int AddressOffset = 36;
++  constexpr int BackChainOffset = 40;
++  constexpr int BasePointerOffset = 48;
++
++  SmallVector<MachineBasicBlock *, 8> CallSites;
++  SmallPtrSet<MachineBasicBlock *, 8> InvokeBlocks;
++  SmallVector<MachineBasicBlock *, 8> LandingPads;
++  for (MachineBasicBlock &BB : MF) {
++    if (!BB.isEHPad())
++      continue;
++    for (const MachineInstr &Label : BB) {
++      if (!Label.isEHLabel())
++        continue;
++      MCSymbol *Symbol = Label.getOperand(0).getMCSymbol();
++      if (!MF.hasCallSiteLandingPad(Symbol))
++        continue;
++      for (unsigned Site : MF.getCallSiteLandingPad(Symbol)) {
++        if (Site > CallSites.size())
++          CallSites.resize(Site);
++        CallSites[Site - 1] = &BB;
++      }
++      LandingPads.push_back(&BB);
++      InvokeBlocks.insert_range(BB.predecessors());
++      break;
++    }
++  }
++  assert(!CallSites.empty() && "SjLj dispatch has no call sites");
++
++  MachineBasicBlock *Dispatch = MF.CreateMachineBasicBlock();
++  MF.push_back(Dispatch);
++  Dispatch->setIsEHPad();
++  Dispatch->setMachineBlockAddressTaken();
++
++  auto StoreAddress = [&](MCSymbol *Symbol, int Offset) {
++    Register Hi = MRI.createVirtualRegister(&PPC::GPRCRegClass);
++    MRI.constrainRegClass(Hi, &PPC::GPRC_NOR0RegClass);
++    Register Address = MRI.createVirtualRegister(&PPC::GPRCRegClass);
++    BuildMI(*MBB, MI, DL, TII.get(PPC::LIS), Hi)
++        .addSym(Symbol, PPCII::MO_HA);
++    BuildMI(*MBB, MI, DL, TII.get(PPC::ADDI), Address)
++        .addReg(Hi)
++        .addSym(Symbol, PPCII::MO_LO);
++    BuildMI(*MBB, MI, DL, TII.get(PPC::STW))
++        .addReg(Address)
++        .addImm(Offset)
++        .addFrameIndex(FI);
++  };
++  StoreAddress(Dispatch->getSymbol(), AddressOffset);
++  StoreAddress(MF.getContext().getOrCreateSymbol(Twine("GCC_except_table") +
++                                                 Twine(MF.getFunctionNumber())),
++               LSDAOffset);
++
++  Register BackChain = MRI.createVirtualRegister(&PPC::GPRCRegClass);
++  BuildMI(*MBB, MI, DL, TII.get(PPC::LWZ), BackChain)
++      .addImm(0)
++      .addReg(PPC::R1);
++  BuildMI(*MBB, MI, DL, TII.get(PPC::STW))
++      .addReg(BackChain)
++      .addImm(BackChainOffset)
++      .addFrameIndex(FI);
++  if (TRI.hasBasePointer(MF))
++    BuildMI(*MBB, MI, DL, TII.get(PPC::STW))
++        .addReg(PPC::BP)
++        .addImm(BasePointerOffset)
++        .addFrameIndex(FI);
++
++  BuildMI(Dispatch, DL, TII.get(PPC::EH_SjLj_DispatchClobbers))
++      .addRegMask(TRI.getNoPreservedMask());
++  if (TRI.hasBasePointer(MF))
++    BuildMI(Dispatch, DL, TII.get(PPC::LWZ), PPC::BP)
++        .addImm(BasePointerOffset)
++        .addFrameIndex(FI);
++  Register SiteReg = MRI.createVirtualRegister(&PPC::GPRCRegClass);
++  BuildMI(Dispatch, DL, TII.get(PPC::LWZ), SiteReg)
++      .addImm(CallSiteOffset)
++      .addFrameIndex(FI);
++
++  // The personality changes the call-site field to a zero-based landing pad
++  // index. Keep ordinary paired conditional and unconditional branches so the
++  // branch passes can relax targets outside the conditional branch range.
++  MachineBasicBlock *Test = Dispatch;
++  for (unsigned I = 0, E = CallSites.size(); I != E; ++I) {
++    MachineBasicBlock *Pad = CallSites[I];
++    if (!Pad)
++      continue;
++    Register CR = MRI.createVirtualRegister(&PPC::CRRCRegClass);
++    if (isUInt<16>(I)) {
++      BuildMI(Test, DL, TII.get(PPC::CMPLWI), CR).addReg(SiteReg).addImm(I);
++    } else {
++      Register Hi = MRI.createVirtualRegister(&PPC::GPRCRegClass);
++      Register Index = MRI.createVirtualRegister(&PPC::GPRCRegClass);
++      BuildMI(Test, DL, TII.get(PPC::LIS), Hi).addImm(I >> 16);
++      BuildMI(Test, DL, TII.get(PPC::ORI), Index).addReg(Hi).addImm(I & 0xffff);
++      BuildMI(Test, DL, TII.get(PPC::CMPLW), CR).addReg(SiteReg).addReg(Index);
++    }
++    MachineBasicBlock *Next = MF.CreateMachineBasicBlock();
++    MF.push_back(Next);
++    BuildMI(Test, DL, TII.get(PPC::BCC)).addImm(PPC::PRED_EQ).addReg(CR).addMBB(Pad);
++    BuildMI(Test, DL, TII.get(PPC::B)).addMBB(Next);
++    Test->addSuccessor(Pad);
++    Test->addSuccessor(Next);
++    Test = Next;
++  }
++  BuildMI(Test, DL, TII.get(PPC::TRAP));
++
++  for (MachineBasicBlock *Invoke : InvokeBlocks) {
++    SmallVector<MachineBasicBlock *, 2> Successors(Invoke->successors());
++    for (MachineBasicBlock *Successor : Successors)
++      if (Successor->isEHPad())
++        Invoke->removeSuccessor(Successor);
++    Invoke->addSuccessor(Dispatch, BranchProbability::getZero());
++    Invoke->normalizeSuccProbs();
++
++    // GCC's longjmp restores only the frame and stack registers. Model the
++    // other callee-saved registers as redefined by the invoke so the caller's
++    // values also get saved in this frame, including on the exceptional path.
++    for (MachineInstr &Call : llvm::reverse(*Invoke)) {
++      if (!Call.isCall())
++        continue;
++      MachineInstrBuilder InvokeCall(MF, &Call);
++      for (const MCPhysReg *Saved = TRI.getCalleeSavedRegs(&MF); *Saved; ++Saved)
++        if (!Call.definesRegister(*Saved, &TRI))
++          InvokeCall.addReg(*Saved, RegState::ImplicitDefine | RegState::Dead);
++      break;
++    }
++  }
++  for (MachineBasicBlock *Pad : LandingPads)
++    Pad->setIsEHPad(false);
++
++  MI.eraseFromParent();
++  return MBB;
++}
++
+ llvm::MachineBasicBlock *
+ PPCTargetLowering::emitEHSjLjSetJmp(MachineInstr &MI,
+                                     MachineBasicBlock *MBB) const {
+@@ -14566,6 +14713,9 @@
+     if (Subtarget.is64BitELFABI() && !Subtarget.isUsingPCRelativeCalls())
+       MI.addOperand(MachineOperand::CreateReg(PPC::X2, false, true));
+     return emitPatchPoint(MI, BB);
++
++  case PPC::EH_SjLj_SetupDispatch:
++    return emitEHSjLjDispatch(MI, BB);
+ 
+   case PPC::EH_SjLj_SetJmp32:
+   case PPC::EH_SjLj_SetJmp64:
+@@ -19709,11 +19859,15 @@
+ 
+ Register PPCTargetLowering::getExceptionPointerRegister(
+     const Constant *PersonalityFn) const {
++  if (getTargetMachine().getExceptionModel() == ExceptionHandling::SjLj)
++    return Register();
+   return Subtarget.isPPC64() ? PPC::X3 : PPC::R3;
+ }
+ 
+ Register PPCTargetLowering::getExceptionSelectorRegister(
+     const Constant *PersonalityFn) const {
++  if (getTargetMachine().getExceptionModel() == ExceptionHandling::SjLj)
++    return Register();
+   return Subtarget.isPPC64() ? PPC::X4 : PPC::R4;
+ }
+ 
+--- a/llvm/lib/Target/PowerPC/PPCISelLowering.h
++++ b/llvm/lib/Target/PowerPC/PPCISelLowering.h
+@@ -381,6 +381,9 @@
+                                                 unsigned Opcode,
+                                                 unsigned CmpOpcode = 0,
+                                                 unsigned CmpPred = 0) const;
++
++    MachineBasicBlock *emitEHSjLjDispatch(MachineInstr &MI,
++                                         MachineBasicBlock *MBB) const;
+ 
+     MachineBasicBlock *emitEHSjLjSetJmp(MachineInstr &MI,
+                                         MachineBasicBlock *MBB) const;
+--- a/llvm/lib/Target/PowerPC/PPCInstrInfo.td
++++ b/llvm/lib/Target/PowerPC/PPCInstrInfo.td
+@@ -1931,6 +1931,14 @@
+ 
+ }
+ 
++let hasSideEffects = 1 in {
++  def EH_SjLj_SetupDispatch : PPCCustomInserterPseudo<(outs), (ins),
++                             "#EH_SjLj_SetupDispatch", []>;
++  let Size = 0 in
++  def EH_SjLj_DispatchClobbers : PPCEmitTimePseudo<(outs), (ins),
++                                 "#EH_SjLj_DispatchClobbers", []>;
++}
++
+ // While longjmp is a control-flow barrier (fallthrough isn't allowed), setjmp
+ // is not.
+ let hasSideEffects = 1 in {
+@@ -1952,10 +1960,9 @@
+ // This pseudo is never removed from the function, as it serves as
+ // a terminator.  Size is set to 0 to prevent the builtin assembler
+ // from emitting it.
+-let isBranch = 1, isTerminator = 1, Size = 0 in {
++let isBranch = 1, isTerminator = 1, Size = 0 in
+   def EH_SjLj_Setup : PPCEmitTimePseudo<(outs), (ins directbrtarget:$dst),
+                         "#EH_SjLj_Setup\t$dst", []>;
+-}
+ 
+ // System call.
+ let PPC970_Unit = 7 in {
+--- /dev/null
++++ b/llvm/test/CodeGen/PowerPC/amigaos4-sjlj.ll
+@@ -0,0 +1,30 @@
++; RUN: llc -exception-model=sjlj -verify-machineinstrs < %s | FileCheck %s
++
++target triple = "powerpc-unknown-amigaos4"
++
++declare i32 @__gxx_personality_sj0(...)
++declare void @may_throw()
++
++define i32 @catch_all() personality ptr @__gxx_personality_sj0 {
++entry:
++  invoke void @may_throw() to label %second unwind label %first_catch
++second:
++  invoke void @may_throw() to label %done unwind label %second_catch
++done:
++  ret i32 0
++first_catch:
++  %first = landingpad {ptr, i32} catch ptr null
++  ret i32 1
++second_catch:
++  %second_result = landingpad {ptr, i32} catch ptr null
++  ret i32 2
++}
++
++; CHECK-LABEL: catch_all:
++; CHECK:       GCC_except_table0@ha
++; CHECK:       bl _Unwind_SjLj_Register
++; CHECK-COUNT-2: bl may_throw
++; CHECK:       bl _Unwind_SjLj_Unregister
++; CHECK-DAG:   cmplwi{{.*}}0
++; CHECK-DAG:   cmplwi{{.*}}1
++; CHECK:       GCC_except_table0:

@@ -1,0 +1,269 @@
+--- a/clang/lib/Headers/CMakeLists.txt
++++ b/clang/lib/Headers/CMakeLists.txt
+@@ -312,6 +312,10 @@
+   __clang_gpu_intrinsics.h
+   )
+ 
++set(amiga_files
++  amiga_taglists.h
++)
++
+ set(windows_only_files
+   intrin0.h
+   intrin.h
+@@ -343,6 +347,7 @@
+   ${x86_files}
+   ${gpu_files}
+   ${webassembly_files}
++  ${amiga_files}
+   ${windows_only_files}
+   ${utility_files}
+   )
+@@ -580,6 +585,7 @@
+                  "opencl-resource-headers"
+                  "openmp-resource-headers"
+                  "llvm-libc-resource-headers"
++                 "amiga-resource-headers"
+                  "windows-resource-headers"
+                  "utility-resource-headers")
+ 
+@@ -611,6 +617,7 @@
+ add_header_target("llvm-libc-resource-headers" ${llvm_libc_wrapper_files})
+ add_header_target("openmp-resource-headers" ${openmp_wrapper_files})
+ add_header_target("llvm-offload-resource-headers" ${llvm_libc_wrapper_files})
++add_header_target("amiga-resource-headers" ${amiga_files})
+ add_header_target("windows-resource-headers" ${windows_only_files})
+ add_header_target("utility-resource-headers" ${utility_files})
+ 
+--- /dev/null
++++ b/clang/lib/Headers/amiga_taglists.h
+@@ -0,0 +1,229 @@
++//===--- amiga_taglists.h - Amiga TagItem library calls --------*- C -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef __CLANG_AMIGA_TAGLISTS_H
++#define __CLANG_AMIGA_TAGLISTS_H
++
++#include <utility/tagitem.h>
++
++#if defined(__amigaos3__) && defined(__m68k__)
++
++// The classic NDK annotates some callback fields with GCC-specific keywords.
++// Use the plain declarations when including their containing structures.
++#pragma push_macro("__STDARGS__")
++#undef __STDARGS__
++#define __STDARGS__
++#pragma push_macro("__REG__")
++#undef __REG__
++#define __REG__(reg, param) param
++#include <exec/execbase.h>
++#include <intuition/intuition.h>
++#pragma pop_macro("__REG__")
++#pragma pop_macro("__STDARGS__")
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++extern struct ExecBase *SysBase;
++#ifdef __USE_BASETYPE__
++extern struct IntuitionBase *IntuitionBase;
++#else
++extern struct Library *IntuitionBase;
++#endif
++extern struct Library *UtilityBase;
++extern struct DosLibrary *DOSBase;
++extern struct Library *AslBase;
++#ifdef __cplusplus
++}
++#endif
++
++// Use explicit registers for the library ABI. Preserve A6 even when Clang
++// uses it as the C frame pointer. D0/D1/A0/A1 may be changed by the vector.
++#define __CLANG_AMIGA_VECTOR(__base, __lvo, __d0, __d1, __d2, __a0, __a1,      \
++                             __a2, __a3)                                       \
++  __extension__({                                                              \
++    register unsigned long __r_d0 __asm__("d0") = (unsigned long)(__d0);       \
++    register unsigned long __r_d1 __asm__("d1") = (unsigned long)(__d1);       \
++    register unsigned long __r_d2 __asm__("d2") = (unsigned long)(__d2);       \
++    register unsigned long __r_a0 __asm__("a0") = (unsigned long)(__a0);       \
++    register unsigned long __r_a1 __asm__("a1") = (unsigned long)(__a1);       \
++    register unsigned long __r_a2 __asm__("a2") = (unsigned long)(__a2);       \
++    register unsigned long __r_a3 __asm__("a3") = (unsigned long)(__a3);       \
++    __asm__ volatile("move.l %%a6, -(%%sp)\n\t"                                \
++                     "move.l %[base], %%a6\n\t"                                \
++                     "jsr (" #__lvo ",%%a6)\n\t"                               \
++                     "move.l (%%sp)+, %%a6"                                    \
++                     : "+d"(__r_d0), "+d"(__r_d1), "+a"(__r_a0), "+a"(__r_a1)  \
++                     : [base] "a"(__base), "d"(__r_d2), "a"(__r_a2),           \
++                       "a"(__r_a3)                                             \
++                     : "cc", "memory");                                        \
++    __r_d0;                                                                    \
++  })
++
++#define OpenLibrary(name, version)                                             \
++  ((struct Library *)__CLANG_AMIGA_VECTOR(SysBase, -552, (version), 0, 0, 0,   \
++                                          (name), 0, 0))
++#define CloseLibrary(lib)                                                      \
++  ((void)__CLANG_AMIGA_VECTOR(SysBase, -414, 0, 0, 0, 0, (lib), 0, 0))
++
++#define OpenWindowTagList(window, tags)                                        \
++  ((struct Window *)__CLANG_AMIGA_VECTOR(IntuitionBase, -606, 0, 0, 0,         \
++                                         (window), (tags), 0, 0))
++#define OpenScreenTagList(screen, tags)                                        \
++  ((struct Screen *)__CLANG_AMIGA_VECTOR(IntuitionBase, -612, 0, 0, 0,         \
++                                         (screen), (tags), 0, 0))
++#define CloseWindow(window)                                                    \
++  ((void)__CLANG_AMIGA_VECTOR(IntuitionBase, -72, 0, 0, 0, (window), 0, 0, 0))
++#define CloseScreen(screen)                                                    \
++  ((BOOL)__CLANG_AMIGA_VECTOR(IntuitionBase, -66, 0, 0, 0, (screen), 0, 0, 0))
++#define SetWindowPointerA(window, tags)                                        \
++  ((void)__CLANG_AMIGA_VECTOR(IntuitionBase, -816, 0, 0, 0, (window), (tags),  \
++                              0, 0))
++#define NewObjectA(cl, id, tags)                                               \
++  ((APTR)__CLANG_AMIGA_VECTOR(IntuitionBase, -636, 0, 0, 0, (cl), (id),        \
++                              (tags), 0))
++#define DisposeObject(object)                                                  \
++  ((void)__CLANG_AMIGA_VECTOR(IntuitionBase, -642, 0, 0, 0, (object), 0, 0, 0))
++#define SetAttrsA(object, tags)                                                \
++  ((ULONG)__CLANG_AMIGA_VECTOR(IntuitionBase, -648, 0, 0, 0, (object), (tags), \
++                               0, 0))
++#define SetGadgetAttrsA(gadget, window, requester, tags)                       \
++  ((ULONG)__CLANG_AMIGA_VECTOR(IntuitionBase, -660, 0, 0, 0, (gadget),         \
++                               (window), (requester), (tags)))
++
++#define FindTagItem(tag, list)                                                 \
++  ((struct TagItem *)__CLANG_AMIGA_VECTOR(UtilityBase, -30, (tag), 0, 0,       \
++                                          (list), 0, 0, 0))
++#define GetTagData(tag, fallback, list)                                        \
++  ((ULONG)__CLANG_AMIGA_VECTOR(UtilityBase, -36, (tag), (fallback), 0, (list), \
++                               0, 0, 0))
++#define NextTagItem(cursor)                                                    \
++  ((struct TagItem *)__CLANG_AMIGA_VECTOR(UtilityBase, -48, 0, 0, 0, (cursor), \
++                                          0, 0, 0))
++
++#define AllocDosObject(type, tags)                                             \
++  ((APTR)__CLANG_AMIGA_VECTOR(DOSBase, -228, 0, (type), (tags), 0, 0, 0, 0))
++#define AllocDosObjectTagList(type, tags) AllocDosObject((type), (tags))
++#define FreeDosObject(type, object)                                            \
++  ((void)__CLANG_AMIGA_VECTOR(DOSBase, -234, 0, (type), (object), 0, 0, 0, 0))
++
++#define AllocAslRequest(type, tags)                                            \
++  ((APTR)__CLANG_AMIGA_VECTOR(AslBase, -48, (type), 0, 0, (tags), 0, 0, 0))
++#define FreeAslRequest(request)                                                \
++  ((void)__CLANG_AMIGA_VECTOR(AslBase, -54, 0, 0, 0, (request), 0, 0, 0))
++#define AslRequest(request, tags)                                              \
++  ((BOOL)__CLANG_AMIGA_VECTOR(AslBase, -60, 0, 0, 0, (request), (tags), 0, 0))
++
++#elif defined(__amigaos4__) && defined(__powerpc__)
++
++// Keep the interface definitions but supply Self explicitly from the macros
++// below. The SDK's inline4 macros rely on the GCC libcall extension.
++#pragma push_macro("__USE_INLINE__")
++#undef __USE_INLINE__
++#include <proto/asl.h>
++#include <proto/dos.h>
++#include <proto/exec.h>
++#include <proto/intuition.h>
++#include <proto/utility.h>
++#pragma pop_macro("__USE_INLINE__")
++
++#define OpenLibrary(...) (IExec->OpenLibrary)(IExec, __VA_ARGS__)
++#define CloseLibrary(...) (IExec->CloseLibrary)(IExec, __VA_ARGS__)
++#define GetInterface(...) (IExec->GetInterface)(IExec, __VA_ARGS__)
++#define DropInterface(...) (IExec->DropInterface)(IExec, __VA_ARGS__)
++
++#define OpenWindowTagList(...)                                                 \
++  (IIntuition->OpenWindowTagList)(IIntuition, __VA_ARGS__)
++#define OpenScreenTagList(...)                                                 \
++  (IIntuition->OpenScreenTagList)(IIntuition, __VA_ARGS__)
++#define CloseWindow(...) (IIntuition->CloseWindow)(IIntuition, __VA_ARGS__)
++#define CloseScreen(...) (IIntuition->CloseScreen)(IIntuition, __VA_ARGS__)
++#define SetWindowPointerA(...)                                                 \
++  (IIntuition->SetWindowPointerA)(IIntuition, __VA_ARGS__)
++#define NewObjectA(...) (IIntuition->NewObjectA)(IIntuition, __VA_ARGS__)
++#define DisposeObject(...) (IIntuition->DisposeObject)(IIntuition, __VA_ARGS__)
++#define SetAttrsA(...) (IIntuition->SetAttrsA)(IIntuition, __VA_ARGS__)
++#define SetGadgetAttrsA(...)                                                   \
++  (IIntuition->SetGadgetAttrsA)(IIntuition, __VA_ARGS__)
++#define SetWindowAttrsA(...)                                                   \
++  (IIntuition->SetWindowAttrsA)(IIntuition, __VA_ARGS__)
++
++#define FindTagItem(...) (IUtility->FindTagItem)(IUtility, __VA_ARGS__)
++#define GetTagData(...) (IUtility->GetTagData)(IUtility, __VA_ARGS__)
++#define NextTagItem(...) (IUtility->NextTagItem)(IUtility, __VA_ARGS__)
++
++#define AllocDosObject(...) (IDOS->AllocDosObject)(IDOS, __VA_ARGS__)
++#define AllocDosObjectTagList(...)                                             \
++  (IDOS->AllocDosObjectTagList)(IDOS, __VA_ARGS__)
++#define FreeDosObject(...) (IDOS->FreeDosObject)(IDOS, __VA_ARGS__)
++
++#define AllocAslRequest(...) (IAsl->AllocAslRequest)(IAsl, __VA_ARGS__)
++#define FreeAslRequest(...) (IAsl->FreeAslRequest)(IAsl, __VA_ARGS__)
++#define AslRequest(...) (IAsl->AslRequest)(IAsl, __VA_ARGS__)
++
++#else
++#error "amiga_taglists.h requires an AmigaOS 3 M68k or AmigaOS 4 PowerPC target"
++#endif
++
++#if defined(__amigaos3__) || defined(__amigaos4__)
++// Transform the classic tag/value convention into a contiguous TagItem array.
++// TAG_MORE consumes a pointer and terminates this array. TAG_SKIP counts
++// physical entries, including any otherwise special tags it skips.
++#include <stdarg.h>
++
++static __inline__ unsigned long __clang_amiga_read_tags(Tag tag, va_list args,
++                                                        struct TagItem *items) {
++  unsigned long count = 0;
++  ULONG skip = 0;
++  for (;;) {
++    ULONG value = (skip || tag != TAG_DONE) ? va_arg(args, ULONG) : 0;
++    if (items) {
++      items[count].ti_Tag = tag;
++      items[count].ti_Data = value;
++    }
++    ++count;
++
++    if (skip)
++      --skip;
++    else if (tag == TAG_DONE || tag == TAG_MORE)
++      return count;
++    else if (tag == TAG_SKIP)
++      skip = value;
++
++    tag = va_arg(args, Tag);
++  }
++}
++
++// Keep the storage in the calling wrapper's stack frame through the OS call.
++#define __CLANG_AMIGA_BUILD_TAGS(tag)                                          \
++  va_list args, scan;                                                          \
++  va_start(args, tag);                                                         \
++  va_copy(scan, args);                                                         \
++  unsigned long count = __clang_amiga_read_tags(tag, scan, 0);                 \
++  va_end(scan);                                                                \
++  struct TagItem *items =                                                      \
++      (struct TagItem *)__builtin_alloca(count * sizeof(struct TagItem));      \
++  __clang_amiga_read_tags(tag, args, items);                                   \
++  va_end(args)
++
++static __inline__ struct Window *OpenWindowTags(const struct NewWindow *window,
++                                                Tag tag, ...) {
++  __CLANG_AMIGA_BUILD_TAGS(tag);
++  return OpenWindowTagList(window, items);
++}
++
++static __inline__ struct Screen *OpenScreenTags(const struct NewScreen *screen,
++                                                Tag tag, ...) {
++  __CLANG_AMIGA_BUILD_TAGS(tag);
++  return OpenScreenTagList(screen, items);
++}
++
++#undef __CLANG_AMIGA_BUILD_TAGS
++#endif
++
++#endif // __CLANG_AMIGA_TAGLISTS_H

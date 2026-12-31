@@ -1,0 +1,19 @@
+--- a/clang/lib/Driver/Driver.cpp
++++ b/clang/lib/Driver/Driver.cpp
+@@ -5561,7 +5561,15 @@
+ 
+   // If we have more than one job, then disable integrated-cc1 for now. Do this
+   // also when we need to report process execution statistics.
+-  if (C.getJobs().size() > 1 || CCPrintProcessStats)
++  bool MultipleJobs = C.getJobs().size() > 1;
++#ifdef __AMIGAOS4__
++  // Keep a single CC1 job in the driver even when it is followed by a linker
++  // job. Loading a second copy of this executable can fail on AmigaOS.
++  MultipleJobs = llvm::count_if(C.getJobs(), [](const Command &J) {
++                   return J.InProcess;
++                 }) > 1;
++#endif
++  if (MultipleJobs || CCPrintProcessStats)
+     for (auto &J : C.getJobs())
+       J.InProcess = false;
+ 

@@ -1,0 +1,162 @@
+--- a/clang/lib/Driver/ToolChains/AmigaOS4.cpp
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.cpp
+@@ -66,19 +66,31 @@
+                     const char *LinkingOutput) const override {
+     const ToolChain &TC = getToolChain();
+     const bool Relocatable = Args.hasArg(options::OPT_r);
++    const bool Shared = Args.hasArg(options::OPT_shared);
++    const bool Dynamic = Args.hasFlag(options::OPT_dynamic, options::OPT_static,
++                                      false);
++    const bool Threaded = Args.hasArg(options::OPT_pthread);
+     const bool NoStdLib = Args.hasArg(options::OPT_nostdlib);
+     const bool StartFiles =
+         !Relocatable && !NoStdLib && !Args.hasArg(options::OPT_nostartfiles);
+ 
+-    if (const Arg *A = Args.getLastArg(options::OPT_shared, options::OPT_pie)) {
++    if (const Arg *A = Args.getLastArg(options::OPT_pie)) {
+       TC.getDriver().Diag(diag::err_drv_unsupported_opt_for_target)
+           << A->getSpelling() << TC.getTripleString();
+       return;
+     }
+ 
+     ArgStringList CmdArgs{"-m", "amigaos"};
+-    if (!Relocatable)
+-      CmdArgs.append({"--defsym", "__amigaos4__=1", "-Bstatic", "-q", "-d"});
++    if (!Relocatable) {
++      CmdArgs.append({"--defsym", "__amigaos4__=1"});
++      if (!Shared && !Dynamic)
++        CmdArgs.push_back("-Bstatic");
++      CmdArgs.append({"-q", "-d"});
++      if (Shared)
++        CmdArgs.append({"-shared", "-dy", "--defsym", "__dynld_version__=1"});
++      else if (Dynamic)
++        CmdArgs.append({"-dy", "-use-dynld"});
++    }
+     Args.addAllArgs(CmdArgs, {options::OPT_r, options::OPT_s, options::OPT_T,
+                               options::OPT_u});
+     CmdArgs.append({"-o", Output.getFilename()});
+@@ -99,20 +111,36 @@
+     }
+ 
+     if (StartFiles) {
+-      AddStartFile("crtbegin.o");
+-      AddStartFile("crt0.o");
++      AddStartFile(Shared ? "shcrtbegin.o" : "crtbegin.o");
++      if (!Shared)
++        AddStartFile("crt0.o");
+     }
+     AddLinkerInputs(TC, Inputs, Args, CmdArgs, JA);
+     if (!Relocatable && !NoStdLib && !Args.hasArg(options::OPT_nodefaultlibs)) {
+-      CmdArgs.append({"--start-group", "-lgcc", "-lgcc_eh"});
+-      if (Args.hasArg(options::OPT_pthread))
++      CmdArgs.push_back("--start-group");
++      if (TC.ShouldLinkCXXStdlib(Args)) {
++        CmdArgs.push_back(Threaded ? "-l:gthr-amigaos-native.o"
++                                   : "-l:gthr-amigaos-single.o");
++        const bool StaticCXX = (Shared || Dynamic) &&
++                               Args.hasArg(options::OPT_static_libstdcxx);
++        if (StaticCXX)
++          CmdArgs.push_back("-Bstatic");
++        TC.AddCXXStdlibLibArgs(Args, CmdArgs);
++        if (StaticCXX)
++          CmdArgs.push_back("-Bdynamic");
++        CmdArgs.push_back("-lm");
++      }
++      CmdArgs.push_back("-lgcc");
++      if (!Shared && !Dynamic)
++        CmdArgs.push_back("-lgcc_eh");
++      if (Threaded)
+         CmdArgs.push_back("-lpthread");
+       if (!Args.hasArg(options::OPT_nolibc))
+         CmdArgs.push_back("-lc");
+       CmdArgs.push_back("--end-group");
+     }
+     if (StartFiles)
+-      AddStartFile("crtend.o");
++      AddStartFile(Shared ? "shcrtend.o" : "crtend.o");
+ 
+     const char *Exec = Args.MakeArgString(TC.GetLinkerPath());
+     C.addCommand(std::make_unique<Command>(JA, *this,
+@@ -136,6 +164,28 @@
+   llvm::sys::path::remove_filename(Root);
+   llvm::sys::path::append(Root, "ppc-amigaos", "SDK");
+   return std::string(Root);
++}
++
++void AmigaOS4::AddClangCXXStdlibIncludeArgs(const ArgList &Args,
++                                           ArgStringList &CC1Args) const {
++  if (Args.hasArg(options::OPT_nostdinc, options::OPT_nostdlibinc,
++                  options::OPT_nostdincxx))
++    return;
++
++  const auto Stdlib = GetCXXStdlibType(Args);
++  const std::string Root = computeSysRoot();
++  if (Stdlib == CST_Libcxx) {
++    SmallString<128> Includes(Root);
++    llvm::sys::path::append(Includes, "clib4", "include", "c++", "v1");
++    addSystemInclude(Args, CC1Args, Includes);
++    return;
++  }
++  for (StringRef Dir : {"clib4/include/c++", "clib4/include/c++/ppc-amigaos/clib4",
++                        "clib4/include/c++/backward"}) {
++    SmallString<128> Includes(Root);
++    llvm::sys::path::append(Includes, Dir);
++    addSystemInclude(Args, CC1Args, Includes);
++  }
+ }
+ 
+ void AmigaOS4::AddClangSystemIncludeArgs(const ArgList &Args,
+--- a/clang/lib/Driver/ToolChains/AmigaOS4.h
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.h
+@@ -25,7 +25,13 @@
+   bool hasBlocksRuntime() const override { return false; }
+   const char *getDefaultLinker() const override { return "ppc-amigaos-ld"; }
+ 
++  CXXStdlibType GetDefaultCXXStdlibType() const override {
++    return CST_Libstdcxx;
++  }
+   std::string computeSysRoot() const override;
++  void AddClangCXXStdlibIncludeArgs(
++      const llvm::opt::ArgList &Args,
++      llvm::opt::ArgStringList &CC1Args) const override;
+   void
+   AddClangSystemIncludeArgs(const llvm::opt::ArgList &Args,
+                             llvm::opt::ArgStringList &CC1Args) const override;
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -7516,7 +7516,7 @@
+   // -fuse-cxa-atexit is default.
+   if (!Args.hasFlag(
+           options::OPT_fuse_cxa_atexit, options::OPT_fno_use_cxa_atexit,
+-          !RawTriple.isOSAIX() &&
++          !RawTriple.isOSAIX() && !RawTriple.isOSAmigaOS4() &&
+               (!RawTriple.isOSWindows() ||
+                RawTriple.isWindowsCygwinEnvironment()) &&
+               ((RawTriple.getVendor() != llvm::Triple::MipsTechnologies) ||
+--- /dev/null
++++ b/clang/test/Driver/amigaos4-linking.c
+@@ -0,0 +1,24 @@
++// RUN: %clangxx --target=powerpc-unknown-amigaos4 --sysroot=%S/amiga-sdk -fno-exceptions -### -x c++ %s 2>&1 | FileCheck %s --check-prefix=CXX
++// RUN: %clangxx --target=powerpc-unknown-amigaos4 --sysroot=%S/amiga-sdk -nostdinc++ -nostdlib++ -fno-exceptions -### -x c++ %s 2>&1 | FileCheck %s --check-prefix=NOCXX
++// RUN: %clang --target=powerpc-unknown-amigaos4 --sysroot=%S/amiga-sdk -shared -fPIC -### %s 2>&1 | FileCheck %s --check-prefix=SHARED
++// RUN: %clang --target=powerpc-unknown-amigaos4 --sysroot=%S/amiga-sdk -dynamic -### %s 2>&1 | FileCheck %s --check-prefix=DYNAMIC
++
++// CXX: "-internal-isystem" "{{.*}}amiga-sdk/clib4/include/c++"
++// CXX-SAME: "-internal-isystem" "{{.*}}amiga-sdk/clib4/include/c++/ppc-amigaos/clib4"
++// CXX-SAME: "-fno-use-cxa-atexit"
++// CXX: "--start-group" "-l:gthr-amigaos-single.o" "-lstdc++" "-lm" "-lgcc" "-lgcc_eh" "-lc" "--end-group"
++
++// NOCXX-NOT: clib4/include/c++
++// NOCXX-NOT: "-lstdc++"
++// NOCXX-NOT: gthr-amigaos
++// NOCXX: "--start-group" "-lgcc" "-lgcc_eh" "-lc" "--end-group"
++
++// SHARED: "-shared" "-dy" "--defsym" "__dynld_version__=1"
++// SHARED-SAME: "{{.*}}/shcrtbegin.o"
++// SHARED-SAME: "--start-group" "-lgcc" "-lc" "--end-group"
++// SHARED-SAME: "{{.*}}/shcrtend.o"
++// SHARED-NOT: crt0.o
++
++// DYNAMIC: "-dy" "-use-dynld"
++// DYNAMIC-SAME: "{{.*}}/crtbegin.o" "{{.*}}/crt0.o"
++// DYNAMIC-SAME: "--start-group" "-lgcc" "-lc" "--end-group"

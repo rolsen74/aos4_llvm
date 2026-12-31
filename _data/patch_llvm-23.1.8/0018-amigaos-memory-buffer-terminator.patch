@@ -1,0 +1,16 @@
+--- a/llvm/lib/Support/MemoryBuffer.cpp
++++ b/llvm/lib/Support/MemoryBuffer.cpp
+@@ -377,6 +377,13 @@
+   return false;
+ #endif
+ 
++#if defined(__amigaos__)
++  // clib4's mmap only allocates the requested bytes. Use a copied buffer
++  // when callers need a readable null terminator after the end of the file.
++  if (RequiresNullTerminator)
++    return false;
++#endif
++
+   // mmap may leave the buffer without null terminator if the file size changed
+   // by the time the last page is mapped in, so avoid it if the file size is
+   // likely to change.

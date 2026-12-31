@@ -1,0 +1,46 @@
+--- a/clang/lib/Driver/ToolChains/AmigaOS4.cpp
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.cpp
+@@ -131,6 +131,13 @@
+       if (!Shared)
+         AddStartFile("crt0.o");
+     }
++    // Provide the C++ thread support before scanning input archives. A build
++    // system may pass the C driver's implicit gthr archive alongside them.
++    // An LLD-linked shared C++ library imports these symbols from its host.
++    if (!Relocatable && !NoStdLib && !Args.hasArg(options::OPT_nodefaultlibs) &&
++        LinkCXX && (!IsLLD || !Shared || !SharedCXX))
++      CmdArgs.push_back(Threaded || SharedCXX ? "-l:gthr-amigaos-native.o"
++                                              : "-l:gthr-amigaos-single.o");
+     if (IsLLD)
+       if (auto Mode = TC.getLTOMode(Args); Mode != LTOK_None)
+         addLTOOptions(TC, Args, CmdArgs, Output, Inputs, Mode == LTOK_Thin);
+@@ -139,11 +146,6 @@
+       CmdArgs.push_back("--start-group");
+       if (LinkCXX) {
+         CmdArgs.push_back("-l:clang-dso-dtors.o");
+-        // The SDK's gthr objects are not PIC. An LLD-linked shared library
+-        // imports the gthread functions supplied by its C++ executable.
+-        if (!IsLLD || !Shared || !SharedCXX)
+-          CmdArgs.push_back(Threaded || SharedCXX ? "-l:gthr-amigaos-native.o"
+-                                                  : "-l:gthr-amigaos-single.o");
+         const bool StaticCXX = (Shared || Dynamic) && !SharedCXX;
+         if (StaticCXX)
+           CmdArgs.push_back("-Bstatic");
+--- a/clang/test/Driver/amigaos4-linking.c
++++ b/clang/test/Driver/amigaos4-linking.c
+@@ -1,4 +1,4 @@
+-// RUN: %clangxx --target=powerpc-unknown-amigaos4 --sysroot=%S/amiga-sdk -fno-exceptions -### -x c++ %s 2>&1 | FileCheck %s --check-prefix=CXX
++// RUN: %clangxx --target=powerpc-unknown-amigaos4 --sysroot=%S/amiga-sdk -fno-exceptions -### -x c++ %s -lgthr-amigaos-single 2>&1 | FileCheck %s --check-prefix=CXX
+ // RUN: %clangxx --target=powerpc-unknown-amigaos4 --sysroot=%S/amiga-sdk -nostdinc++ -nostdlib++ -fno-exceptions -### -x c++ %s 2>&1 | FileCheck %s --check-prefix=NOCXX
+ // RUN: %clang --target=powerpc-unknown-amigaos4 --sysroot=%S/amiga-sdk -shared -fPIC -### %s 2>&1 | FileCheck %s --check-prefix=SHARED
+ // RUN: %clang --target=powerpc-unknown-amigaos4 --sysroot=%S/amiga-sdk -dynamic -### %s 2>&1 | FileCheck %s --check-prefix=DYNAMIC
+@@ -6,7 +6,8 @@
+ // CXX: "-internal-isystem" "{{.*}}amiga-sdk/clib4/include/c++"
+ // CXX-SAME: "-internal-isystem" "{{.*}}amiga-sdk/clib4/include/c++/ppc-amigaos/clib4"
+ // CXX-SAME: "-fno-use-cxa-atexit"
+-// CXX: "--start-group" "-l:clang-dso-dtors.o" "-l:gthr-amigaos-single.o" "-lstdc++" "-lm" "-lgcc" "-lgcc_eh" "-lc" "--end-group"
++// CXX: "-l:gthr-amigaos-single.o" "{{.*}}.o" "-lgthr-amigaos-single"
++// CXX-SAME: "--start-group" "-l:clang-dso-dtors.o" "-lstdc++" "-lm" "-lgcc" "-lgcc_eh" "-lc" "--end-group"
+ 
+ // NOCXX-NOT: clib4/include/c++
+ // NOCXX-NOT: "-lstdc++"

@@ -1,0 +1,162 @@
+--- a/flang/lib/Optimizer/Builder/FIRBuilder.cpp
++++ b/flang/lib/Optimizer/Builder/FIRBuilder.cpp
+@@ -30,6 +30,7 @@
+ #include "mlir/Dialect/OpenMP/OpenMPDialect.h"
+ #include "llvm/ADT/ArrayRef.h"
+ #include "llvm/ADT/StringExtras.h"
++#include "llvm/ADT/StringSwitch.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/Support/MD5.h"
+@@ -49,10 +50,60 @@
+   return fir::createFuncOp(loc, module, name, ty, /*attrs*/ {}, symbolTable);
+ }
+ 
++// Runtime signature reflection uses the host C++ types. On AmigaOS 4,
++// size_t in the I/O interface is 32 bits, while explicit int64_t values
++// and inquiry hashes are still 64 bits.
++static mlir::FunctionType adjustAmigaOS4IoType(llvm::StringRef name,
++                                               mlir::FunctionType ty) {
++  if (!name.consume_front("_FortranAio"))
++    return ty;
++
++  static constexpr unsigned arg1[] = {1};
++  static constexpr unsigned arg2[] = {2};
++  static constexpr unsigned arg3[] = {3};
++  static constexpr unsigned args13[] = {1, 3};
++  static constexpr unsigned args25[] = {2, 5};
++  static constexpr unsigned args136[] = {1, 3, 6};
++  auto indices = llvm::StringSwitch<llvm::ArrayRef<unsigned>>(name)
++                     .Cases({"BeginExternalFormattedInput",
++                             "BeginExternalFormattedOutput", "BeginInquireFile",
++                             "SetRecl"}, arg1)
++                     .Cases({"BeginInternalArrayListInput",
++                             "BeginInternalArrayListOutput", "GetIoMsg",
++                             "InputAscii", "InputCharacter", "OutputAscii",
++                             "OutputCharacter", "SetAccess", "SetAction",
++                             "SetAdvance", "SetAsynchronous", "SetBlank",
++                             "SetCarriagecontrol", "SetConvert", "SetDecimal",
++                             "SetDelim", "SetEncoding", "SetFile", "SetForm",
++                             "SetLeadingZero", "SetPad", "SetPosition",
++                             "SetRound", "SetSign", "SetStatus"}, arg2)
++                     .Cases({"CheckUnitNumberInRange64",
++                             "CheckUnitNumberInRange128", "InquireCharacter"},
++                            arg3)
++                     .Cases({"BeginInternalListInput", "BeginInternalListOutput"},
++                            args13)
++                     .Cases({"BeginInternalArrayFormattedInput",
++                             "BeginInternalArrayFormattedOutput"}, args25)
++                     .Cases({"BeginInternalFormattedInput",
++                             "BeginInternalFormattedOutput"}, args136)
++                     .Default({});
++  auto sizeTy = mlir::IntegerType::get(ty.getContext(), 32);
++  if (name == "GetSize" || name == "GetIoLength")
++    return mlir::FunctionType::get(ty.getContext(), ty.getInputs(), sizeTy);
++  if (indices.empty())
++    return ty;
++  llvm::SmallVector<mlir::Type> inputs(ty.getInputs());
++  for (unsigned index : indices)
++    inputs[index] = sizeTy;
++  return mlir::FunctionType::get(ty.getContext(), inputs, ty.getResults());
++}
++
+ mlir::func::FuncOp
+ fir::FirOpBuilder::createRuntimeFunction(mlir::Location loc,
+                                          llvm::StringRef name,
+                                          mlir::FunctionType ty, bool isIO) {
++  if (fir::getTargetTriple(getModule()).isOSAmigaOS4())
++    ty = adjustAmigaOS4IoType(name, ty);
+   mlir::func::FuncOp func = createFunction(loc, name, ty);
+   func->setAttr(fir::FIROpsDialect::getFirRuntimeAttrName(), getUnitAttr());
+   if (isIO)
+--- a/flang/lib/Optimizer/CodeGen/TypeConverter.cpp
++++ b/flang/lib/Optimizer/CodeGen/TypeConverter.cpp
+@@ -222,9 +222,9 @@
+   else
+     dataDescFields.push_back(
+         mlir::LLVM::LLVMPointerType::get(eleTy.getContext()));
+-  // elem_len
+-  dataDescFields.push_back(
+-      getDescFieldTypeModel<kElemLenPosInBox>()(&getContext()));
++  // CFI_cdesc_t::elem_len is target size_t.
++  auto sizeTy = mlir::IntegerType::get(&getContext(), getPointerBitwidth());
++  dataDescFields.push_back(sizeTy);
+   // version
+   dataDescFields.push_back(
+       getDescFieldTypeModel<kVersionPosInBox>()(&getContext()));
+@@ -251,7 +251,8 @@
+       rank = 0;
+   }
+   if (rank > 0) {
+-    auto rowTy = getDescFieldTypeModel<kDimsPosInBox>()(&getContext());
++    // A CFI_dim_t stores three target ptrdiff_t values.
++    auto rowTy = mlir::LLVM::LLVMArrayType::get(sizeTy, 3);
+     dataDescFields.push_back(mlir::LLVM::LLVMArrayType::get(rowTy, rank));
+   }
+   // opt-type-ptr: i8* (see fir.tdesc)
+--- a/flang/lib/Optimizer/CodeGen/FIROpPatterns.cpp
++++ b/flang/lib/Optimizer/CodeGen/FIROpPatterns.cpp
+@@ -146,9 +146,10 @@
+          "in memory");
+   mlir::LLVM::GEPOp p = genGEP(loc, boxTy.llvm, rewriter, box, 0,
+                                static_cast<int>(kDimsPosInBox), dim, off);
+-  auto loadOp = mlir::LLVM::LoadOp::create(rewriter, loc, ty, p);
++  auto fieldTy = getBoxEleTy(boxTy.llvm, {kDimsPosInBox, 0, off});
++  auto loadOp = mlir::LLVM::LoadOp::create(rewriter, loc, fieldTy, p);
+   attachTBAATag(loadOp, boxTy.fir, nullptr, p);
+-  return loadOp;
++  return integerCast(loc, rewriter, ty, loadOp);
+ }
+ 
+ mlir::Value ConvertFIRToLLVMPattern::getDimFieldFromBox(
+@@ -157,13 +158,15 @@
+   if (mlir::isa<mlir::LLVM::LLVMPointerType>(box.getType())) {
+     mlir::LLVM::GEPOp p = genGEP(loc, boxTy.llvm, rewriter, box, 0,
+                                  static_cast<int>(kDimsPosInBox), dim, off);
+-    auto loadOp = mlir::LLVM::LoadOp::create(rewriter, loc, ty, p);
++    auto fieldTy = getBoxEleTy(boxTy.llvm, {kDimsPosInBox, dim, off});
++    auto loadOp = mlir::LLVM::LoadOp::create(rewriter, loc, fieldTy, p);
+     attachTBAATag(loadOp, boxTy.fir, nullptr, p);
+-    return loadOp;
++    return integerCast(loc, rewriter, ty, loadOp);
+   }
+-  return mlir::LLVM::ExtractValueOp::create(
++  auto field = mlir::LLVM::ExtractValueOp::create(
+       rewriter, loc, box,
+       llvm::ArrayRef<std::int64_t>{kDimsPosInBox, dim, off});
++  return integerCast(loc, rewriter, ty, field);
+ }
+ 
+ mlir::Value ConvertFIRToLLVMPattern::getStrideFromBox(
+@@ -185,7 +188,13 @@
+ mlir::Value ConvertFIRToLLVMPattern::getElementSizeFromBox(
+     mlir::Location loc, mlir::Type resultTy, TypePair boxTy, mlir::Value box,
+     mlir::ConversionPatternRewriter &rewriter) const {
+-  return getValueFromBox(loc, boxTy, box, resultTy, rewriter, kElemLenPosInBox);
++  auto fieldTy = getBoxEleTy(boxTy.llvm, {kElemLenPosInBox});
++  auto value = getValueFromBox(loc, boxTy, box, fieldTy, rewriter,
++                               kElemLenPosInBox);
++  if (mlir::LLVM::getPrimitiveTypeSizeInBits(fieldTy) <
++      mlir::LLVM::getPrimitiveTypeSizeInBits(resultTy))
++    return rewriter.createOrFold<mlir::LLVM::ZExtOp>(loc, resultTy, value);
++  return integerCast(loc, rewriter, resultTy, value);
+ }
+ 
+ /// Read base address from a fir.box. Returned address has type ty.
+--- /dev/null
++++ b/flang/test/Driver/amigaos4-runtime-abi.f90
+@@ -0,0 +1,14 @@
++! REQUIRES: powerpc-registered-target
++! RUN: %flang --target=powerpc-unknown-amigaos4 -O1 -S -emit-llvm %s -o - | FileCheck %s
++
++! CHECK: alloca { ptr, i32, i32, i8, i8, i8, i8 }
++! CHECK: call ptr @_FortranAioBeginInternalFormattedOutput(ptr {{.*}}, i32 16, ptr {{.*}}, i32 4, ptr null, ptr null, i32 0, ptr {{.*}}, i32 {{.*}})
++! CHECK: call ptr @_FortranAioBeginExternalFormattedOutput(ptr {{.*}}, i32 3, ptr null, i32 6, ptr {{.*}}, i32 {{.*}})
++! CHECK: call i1 @_FortranAioOutputAscii(ptr {{.*}}, ptr {{.*}}, i32 16)
++! CHECK: call void @_FortranAExecuteCommandLine(
++program io_width
++  character(16) :: buffer
++  write (buffer, '(i0)') 42
++  print '(a)', buffer
++  call execute_command_line('Echo hello')
++end program

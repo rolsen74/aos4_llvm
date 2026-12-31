@@ -1,0 +1,325 @@
+--- a/llvm/lib/Support/LockFileManager.cpp
++++ b/llvm/lib/Support/LockFileManager.cpp
+@@ -31,6 +31,7 @@
+ #include <windows.h>
+ #endif
+ #if LLVM_ON_UNIX
++#include <signal.h>
+ #include <unistd.h>
+ #endif
+ 
+@@ -113,14 +114,23 @@
+ }
+ 
+ bool LockFileManager::processStillExecuting(StringRef HostID, int PID) {
+-#if LLVM_ON_UNIX && !defined(__ANDROID__)
++#if LLVM_ON_UNIX && !defined(__ANDROID__) && \
++    (!defined(__amigaos__) || defined(__amigaos4__))
+   SmallString<256> StoredHostID;
+   if (getHostID(StoredHostID))
+     return true; // Conservatively assume it's executing on error.
+ 
+-  // Check whether the process is dead. If so, we're done.
+-  if (StoredHostID == HostID && getsid(PID) == -1 && errno == ESRCH)
++  if (StoredHostID != HostID || PID <= 0)
++    return true;
++
++#ifdef __amigaos4__
++  // clib4 has kill but no getsid. Avoid raise(0) for our own task.
++  if (PID != getpid() && kill(PID, 0) == -1 && errno == ESRCH)
+     return false;
++#else
++  if (getsid(PID) == -1 && errno == ESRCH)
++    return false;
++#endif
+ #endif
+ 
+   return true;
+--- a/llvm/lib/Support/Program.cpp
++++ b/llvm/lib/Support/Program.cpp
+@@ -29,6 +29,16 @@
+                     unsigned MemoryLimit, std::string *ErrMsg,
+                     BitVector *AffinityMask, bool DetachProcess);
+ 
++#ifdef __amigaos__
++static int ExecuteAndWaitAmiga(StringRef Program, ArrayRef<StringRef> Args,
++                               std::optional<ArrayRef<StringRef>> Env,
++                               ArrayRef<std::optional<StringRef>> Redirects,
++                               unsigned SecondsToWait, unsigned MemoryLimit,
++                               std::string *ErrMsg, bool *ExecutionFailed,
++                               std::optional<ProcessStatistics> *ProcStat,
++                               BitVector *AffinityMask);
++#endif
++
+ int sys::ExecuteAndWait(StringRef Program, ArrayRef<StringRef> Args,
+                         std::optional<ArrayRef<StringRef>> Env,
+                         ArrayRef<std::optional<StringRef>> Redirects,
+@@ -37,6 +47,11 @@
+                         std::optional<ProcessStatistics> *ProcStat,
+                         BitVector *AffinityMask) {
+   assert(Redirects.empty() || Redirects.size() == 3);
++#ifdef __amigaos__
++  return ExecuteAndWaitAmiga(Program, Args, Env, Redirects, SecondsToWait,
++                             MemoryLimit, ErrMsg, ExecutionFailed, ProcStat,
++                             AffinityMask);
++#else
+   ProcessInfo PI;
+   if (Execute(PI, Program, Args, Env, Redirects, MemoryLimit, ErrMsg,
+               AffinityMask, /*DetachProcess=*/false)) {
+@@ -52,6 +67,7 @@
+     *ExecutionFailed = true;
+ 
+   return -1;
++#endif
+ }
+ 
+ ProcessInfo sys::ExecuteNoWait(StringRef Program, ArrayRef<StringRef> Args,
+--- a/llvm/lib/Support/Unix/Memory.inc
++++ b/llvm/lib/Support/Unix/Memory.inc
+@@ -163,6 +163,11 @@
+ 
+ std::error_code Memory::protectMappedMemory(const MemoryBlock &M,
+                                             unsigned Flags) {
++#if defined(__amigaos__)
++  if (M.Address == nullptr || M.AllocatedSize == 0)
++    return std::error_code();
++  return std::make_error_code(std::errc::operation_not_supported);
++#else
+   static const Align PageSize = Align(Process::getPageSizeEstimate());
+   if (M.Address == nullptr || M.AllocatedSize == 0)
+     return std::error_code();
+@@ -202,6 +207,7 @@
+     Memory::InvalidateInstructionCache(M.Address, M.AllocatedSize);
+ 
+   return std::error_code();
++#endif
+ }
+ 
+ /// InvalidateInstructionCache - Before the JIT can run a block of code
+--- a/llvm/lib/Support/Unix/Path.inc
++++ b/llvm/lib/Support/Unix/Path.inc
+@@ -522,8 +522,8 @@
+ #elif defined(__EMSCRIPTEN__)
+   // Emscripten doesn't currently support remote filesystem mounts.
+   return true;
+-#elif defined(__HAIKU__)
+-  // Haiku doesn't expose this information.
++#elif defined(__HAIKU__) || defined(__amigaos__)
++  // The host statvfs interface does not expose a local-filesystem flag.
+   return false;
+ #elif defined(__sun)
+   // statvfs::f_basetype contains a null-terminated FSType name of the mounted
+@@ -922,7 +922,7 @@
+   assert(Mode == mapped_file_region::readonly);
+   if (!Mapping)
+     return;
+-#if defined(__MVS__) || defined(_AIX)
++#if defined(__MVS__) || defined(_AIX) || defined(__amigaos__)
+     // If we don't have madvise, or it isn't beneficial, treat this as a no-op.
+ #elif defined(POSIX_MADV_DONTNEED)
+   ::posix_madvise(Mapping, Size, POSIX_MADV_DONTNEED);
+@@ -935,7 +935,7 @@
+   assert(Mode == mapped_file_region::readonly);
+   if (!Mapping)
+     return;
+-#if defined(__MVS__) || defined(_AIX)
++#if defined(__MVS__) || defined(_AIX) || defined(__amigaos__)
+   // If we don't have madvise, or it isn't beneficial, treat this as a no-op.
+ #elif defined(POSIX_MADV_WILLNEED)
+   ::posix_madvise(Mapping, Size, POSIX_MADV_WILLNEED);
+@@ -948,7 +948,7 @@
+   assert(Mode == mapped_file_region::readonly);
+   if (!Mapping)
+     return;
+-#if defined(__MVS__) || defined(_AIX)
++#if defined(__MVS__) || defined(_AIX) || defined(__amigaos__)
+   // If we don't have madvise, or it isn't beneficial, treat this as a no-op.
+ #elif defined(POSIX_MADV_RANDOM)
+   ::posix_madvise(Mapping, Size, POSIX_MADV_RANDOM);
+--- a/llvm/lib/Support/Unix/Program.inc
++++ b/llvm/lib/Support/Unix/Program.inc
+@@ -18,6 +18,7 @@
+ #include "llvm/Support/Program.h"
+ 
+ #include "Unix.h"
++#include "llvm/ADT/ScopeExit.h"
+ #include "llvm/ADT/StringExtras.h"
+ #include "llvm/Config/config.h"
+ #include "llvm/Support/AutoConvert.h"
+@@ -27,6 +28,12 @@
+ #include "llvm/Support/Path.h"
+ #include "llvm/Support/StringSaver.h"
+ #include "llvm/Support/raw_ostream.h"
++#ifdef __AMIGAOS4__
++#include <dos/dostags.h>
++#include <exec/exectags.h>
++#include <proto/dos.h>
++#include <proto/exec.h>
++#endif
+ #include <fcntl.h>
+ #include <signal.h>
+ #include <sys/resource.h>
+@@ -64,6 +71,10 @@
+   assert(!Name.empty() && "Must have a name!");
+   // Use the given path verbatim if it contains any slashes; this matches
+   // the behavior of sh(1) and friends.
++#ifdef __amigaos__
++  if (Name.contains(':'))
++    return std::string(Name);
++#endif
+   if (Name.contains('/'))
+     return std::string(Name);
+ 
+@@ -87,6 +98,143 @@
+   return errc::no_such_file_or_directory;
+ }
+ 
++#ifdef __amigaos__
++static bool Execute(ProcessInfo &, StringRef, ArrayRef<StringRef>,
++                    std::optional<ArrayRef<StringRef>>,
++                    ArrayRef<std::optional<StringRef>>, unsigned,
++                    std::string *ErrMsg, BitVector *, bool) {
++  return !MakeErrMsg(ErrMsg, "Asynchronous process execution is unavailable",
++                    ENOSYS);
++}
++
++static int ExecuteAndWaitAmiga(
++    StringRef Program, ArrayRef<StringRef> Args,
++    std::optional<ArrayRef<StringRef>> Env,
++    ArrayRef<std::optional<StringRef>> Redirects, unsigned SecondsToWait,
++    unsigned MemoryLimit, std::string *ErrMsg, bool *ExecutionFailed,
++    std::optional<ProcessStatistics> *ProcStat, BitVector *AffinityMask) {
++  if (ExecutionFailed)
++    *ExecutionFailed = true;
++  if (ProcStat)
++    ProcStat->reset();
++
++#ifdef __AMIGAOS4__
++  if (!Env && !SecondsToWait && !MemoryLimit && !AffinityMask) {
++    // Start the executable directly instead of interpreting any arguments in
++    // a shell. AmigaDOS takes a quoted command tail ending with a newline.
++    std::string Tail;
++    for (StringRef Arg : Args.drop_front(Args.empty() ? 0 : 1)) {
++      if (!Tail.empty())
++        Tail += ' ';
++      Tail += '"';
++      for (char C : Arg) {
++        switch (C) {
++        case '\0':
++        case '\r':
++          MakeErrMsg(ErrMsg, "Invalid character in AmigaDOS argument", EINVAL);
++          return -1;
++        case '\n':
++          Tail += "*N";
++          continue;
++        case '*':
++        case '"':
++          Tail += '*';
++          break;
++        }
++        Tail += C;
++      }
++      Tail += '"';
++    }
++    Tail += '\n';
++
++    std::string Path = Program.str();
++    BPTR Segment = IDOS->LoadSeg(Path.c_str());
++    if (!Segment) {
++      MakeErrMsg(ErrMsg, "Could not load " + Path, ENOENT);
++      return -1;
++    }
++    scope_exit Unload([&] { IDOS->UnLoadSeg(Segment); });
++
++    auto *Port = static_cast<MsgPort *>(IExec->AllocSysObject(ASOT_PORT, nullptr));
++    if (!Port) {
++      MakeErrMsg(ErrMsg, "Could not create AmigaDOS process port", ENOMEM);
++      return -1;
++    }
++    scope_exit FreePort([&] { IExec->FreeSysObject(ASOT_PORT, Port); });
++    DeathMessage Status{};
++    Status.dm_Msg.mn_ReplyPort = Port;
++    Status.dm_Msg.mn_Length = sizeof(Status);
++
++    BPTR Streams[3]{};
++    scope_exit CloseStreams([&] {
++      for (BPTR Stream : Streams)
++        if (Stream)
++          IDOS->Close(Stream);
++    });
++    BPTR Inherited[] = {IDOS->Input(), IDOS->Output(), IDOS->ErrorOutput()};
++    for (unsigned I = 0; I < 3; ++I) {
++      std::optional<StringRef> Redirect =
++          Redirects.empty() ? std::nullopt : Redirects[I];
++      if (I == 2 && Redirect && Redirects[1] == Redirect)
++        Streams[I] = IDOS->DupFileHandle(Streams[1]);
++      else if (Redirect || !Inherited[I]) {
++        std::string File = Redirect && !Redirect->empty() ? Redirect->str()
++                                                          : "NIL:";
++        Streams[I] = IDOS->Open(File.c_str(), I == 0 ? MODE_OLDFILE
++                                                    : MODE_NEWFILE);
++      } else {
++        Streams[I] = IDOS->DupFileHandle(Inherited[I]);
++      }
++      if (!Streams[I]) {
++        MakeErrMsg(ErrMsg, "Could not open AmigaDOS process stream", EIO);
++        return -1;
++      }
++    }
++
++    constexpr unsigned StackSize = 2 * 1024 * 1024;
++    TagItem Tags[] = {
++        {NP_Seglist, static_cast<ULONG>(Segment)},
++        {NP_FreeSeglist, TRUE},
++        {NP_Input, static_cast<ULONG>(Streams[0])},
++        {NP_Output, static_cast<ULONG>(Streams[1])},
++        {NP_Error, static_cast<ULONG>(Streams[2])},
++        {NP_CloseError, TRUE},
++        {NP_Cli, TRUE},
++        {NP_CommandName, reinterpret_cast<ULONG>(Path.c_str())},
++        {NP_Arguments, reinterpret_cast<ULONG>(Tail.c_str())},
++        {NP_StackSize, StackSize},
++        {NP_NotifyOnDeathMessage, reinterpret_cast<ULONG>(&Status)},
++        {TAG_END, 0},
++    };
++    if (!IDOS->CreateNewProc(Tags)) {
++      MakeErrMsg(ErrMsg, "Could not execute " + Path, EIO);
++      return -1;
++    }
++    Unload.release();
++    CloseStreams.release();
++    IExec->WaitPort(Port);
++    IExec->GetMsg(Port);
++    if (ExecutionFailed)
++      *ExecutionFailed = false;
++    return Status.dm_ReturnCode;
++  }
++#endif
++
++  MakeErrMsg(ErrMsg, "Requested process options are unavailable", ENOSYS);
++  return -1;
++}
++
++ProcessInfo llvm::sys::Wait(const ProcessInfo &, std::optional<unsigned>,
++                            std::string *ErrMsg,
++                            std::optional<ProcessStatistics> *ProcStat, bool) {
++  if (ProcStat)
++    ProcStat->reset();
++  MakeErrMsg(ErrMsg, "Asynchronous process execution is unavailable", ENOSYS);
++  ProcessInfo Result;
++  Result.ReturnCode = -1;
++  return Result;
++}
++#else
+ static bool RedirectIO(std::optional<StringRef> Path, int FD, std::string *ErrMsg) {
+   if (!Path) // Noop
+     return false;
+@@ -501,6 +649,8 @@
+   return WaitResult;
+ }
+ 
++#endif // __amigaos__
++
+ std::error_code llvm::sys::ChangeStdinMode(fs::OpenFlags Flags) {
+   if (!(Flags & fs::OF_Text))
+     return ChangeStdinToBinary();

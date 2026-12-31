@@ -1,0 +1,109 @@
+--- a/flang/lib/Optimizer/CodeGen/Target.cpp
++++ b/flang/lib/Optimizer/CodeGen/Target.cpp
+@@ -1072,6 +1072,62 @@
+     marshal.emplace_back(
+         mlir::TupleType::get(eleTy.getContext(), mlir::TypeRange{eleTy, eleTy}),
+         AT{});
++    return marshal;
++  }
++};
++} // namespace
++
++//===----------------------------------------------------------------------===//
++// AmigaOS 4 PowerPC C ABI.
++//===----------------------------------------------------------------------===//
++namespace {
++struct TargetAmigaOS4 : public GenericTarget<TargetAmigaOS4> {
++  using GenericTarget::GenericTarget;
++
++  static constexpr int defaultWidth = 32;
++
++  Marshalling complexArgumentType(mlir::Location loc,
++                                  mlir::Type eleTy) const override {
++    return passComplex(loc, eleTy, /*isResult=*/false);
++  }
++
++  Marshalling complexReturnType(mlir::Location loc,
++                                mlir::Type eleTy) const override {
++    return passComplex(loc, eleTy, /*isResult=*/true);
++  }
++
++  Marshalling structArgumentType(mlir::Location loc, fir::RecordType ty,
++                                 const Marshalling &) const override {
++    return passRecord(loc, ty, /*isResult=*/false);
++  }
++
++  Marshalling structReturnType(mlir::Location loc,
++                               fir::RecordType ty) const override {
++    return passRecord(loc, ty, /*isResult=*/true);
++  }
++
++private:
++  Marshalling passComplex(mlir::Location loc, mlir::Type eleTy,
++                          bool isResult) const {
++    auto [size, alignment] = fir::getTypeSizeAndAlignmentOrCrash(
++        loc, eleTy, getDataLayout(), kindMap);
++    return passIndirect(complexMemoryType(eleTy), alignment, isResult);
++  }
++
++  Marshalling passRecord(mlir::Location loc, fir::RecordType ty,
++                         bool isResult) const {
++    auto [size, alignment] =
++        fir::getTypeSizeAndAlignmentOrCrash(loc, ty, getDataLayout(), kindMap);
++    if (!size)
++      return {};
++    return passIndirect(ty, alignment, isResult);
++  }
++
++  Marshalling passIndirect(mlir::Type ty, unsigned short alignment,
++                           bool isResult) const {
++    Marshalling marshal;
++    marshal.emplace_back(fir::ReferenceType::get(ty),
++                         AT{alignment, /*byval=*/!isResult, /*sret=*/isResult});
+     return marshal;
+   }
+ };
+@@ -1925,6 +1981,10 @@
+                                            std::move(kindMap), targetCPU,
+                                            targetFeatures, targetABI, dl);
+   case llvm::Triple::ArchType::ppc:
++    if (trp.isOSAmigaOS4())
++      return std::make_unique<TargetAmigaOS4>(
++          ctx, std::move(trp), std::move(kindMap), targetCPU, targetFeatures,
++          targetABI, dl);
+     return std::make_unique<TargetPPC>(ctx, std::move(trp), std::move(kindMap),
+                                        targetCPU, targetFeatures, targetABI,
+                                        dl);
+--- /dev/null
++++ b/flang/test/Driver/amigaos4-abi.f90
+@@ -0,0 +1,30 @@
++! REQUIRES: powerpc-registered-target
++! RUN: %flang --target=powerpc-unknown-amigaos4 -O2 -S -emit-llvm %s -o - | FileCheck %s
++! RUN: %flang --target=powerpc-unknown-amigaos4 -fuse-ld=lld -### %s 2>&1 | FileCheck %s --check-prefix=LINK
++
++! LINK: "-lflang_rt.runtime" "-lm"
++
++! CHECK-LABEL: define void @os4_rotate(
++! CHECK-SAME: sret({ double, double }) align 8
++! CHECK-SAME: byval({ double, double }) align 8
++complex(kind=8) function os4_rotate(value) bind(c)
++  complex(kind=8), value :: value
++  os4_rotate = cmplx(-aimag(value), real(value, kind=8), kind=8)
++end function
++
++module os4_records
++  implicit none
++  type, bind(c) :: pair
++    integer(kind=4) :: count
++    real(kind=8) :: weight
++  end type
++contains
++  ! CHECK-LABEL: define void @os4_bump(
++  ! CHECK-SAME: sret(%_QMos4_recordsTpair) align 8
++  ! CHECK-SAME: byval(%_QMos4_recordsTpair) align 8
++  type(pair) function os4_bump(value) bind(c)
++    type(pair), value :: value
++    os4_bump%count = value%count + 1
++    os4_bump%weight = value%weight * 2
++  end function
++end module

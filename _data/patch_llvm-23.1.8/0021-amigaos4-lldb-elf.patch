@@ -1,0 +1,92 @@
+--- a/lldb/source/Plugins/ObjectFile/ELF/ObjectFileELF.cpp
++++ b/lldb/source/Plugins/ObjectFile/ELF/ObjectFileELF.cpp
+@@ -42,6 +42,7 @@
+ #include "llvm/ADT/StringRef.h"
+ #include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/Object/Decompressor.h"
++#include "llvm/Object/ELF.h"
+ #include "llvm/Support/ARMBuildAttributes.h"
+ #include "llvm/Support/CRC.h"
+ #include "llvm/Support/FormatVariadic.h"
+@@ -613,6 +614,42 @@
+     ostype = llvm::Triple::OSType::UnknownOS;
+   }
+   return ostype != llvm::Triple::OSType::UnknownOS;
++}
++
++static bool hasAmigaOS4Marker(llvm::StringRef data) {
++  auto file = llvm::object::ELFFile<llvm::object::ELF32BE>::create(data);
++  if (!file) {
++    llvm::consumeError(file.takeError());
++    return false;
++  }
++  auto sections = file->sections();
++  if (!sections) {
++    llvm::consumeError(sections.takeError());
++    return false;
++  }
++  for (const auto &section : *sections) {
++    if (section.sh_type != SHT_SYMTAB && section.sh_type != SHT_DYNSYM)
++      continue;
++    auto symbols = file->symbols(&section);
++    auto strings = file->getStringTableForSymtab(section, *sections);
++    if (!symbols || !strings) {
++      llvm::consumeError(llvm::joinErrors(symbols.takeError(),
++                                          strings.takeError()));
++      continue;
++    }
++    for (const auto &symbol : *symbols) {
++      if (symbol.st_shndx != SHN_ABS || symbol.st_value != 1)
++        continue;
++      auto name = symbol.getName(*strings);
++      if (!name) {
++        llvm::consumeError(name.takeError());
++        continue;
++      }
++      if (*name == "__amigaos4__")
++        return true;
++    }
++  }
++  return false;
+ }
+ 
+ ModuleSpecList ObjectFileELF::GetModuleSpecifications(
+@@ -1857,6 +1894,16 @@
+           }
+         }
+       }
++
++      // The AmigaOS 4 linkers leave EI_OSABI at System V and mark the
++      // executable with an absolute __amigaos4__ symbol.
++      if (header.e_machine == EM_PPC &&
++          header.e_ident[EI_CLASS] == llvm::ELF::ELFCLASS32 &&
++          header.e_ident[EI_DATA] == llvm::ELF::ELFDATA2MSB &&
++          (header.e_type == ET_EXEC || header.e_type == ET_DYN) &&
++          arch_spec.GetTriple().getOS() == llvm::Triple::UnknownOS &&
++          hasAmigaOS4Marker(llvm::toStringRef(object_data.GetData())))
++        arch_spec.GetTriple().setOS(llvm::Triple::AmigaOS4);
+ 
+       // Make any unknown triple components to be unspecified unknowns.
+       if (arch_spec.GetTriple().getVendor() == llvm::Triple::UnknownVendor)
+--- /dev/null
++++ b/lldb/test/Shell/ObjectFile/ELF/amigaos4.yaml
+@@ -0,0 +1,19 @@
++# RUN: yaml2obj %s -o %t
++# RUN: %lldb -b -o 'target create %t' -o 'image list -t' | FileCheck %s
++# RUN: yaml2obj -D SYM=unmarked %s -o %t.generic
++# RUN: %lldb -b -o 'target create %t.generic' -o 'image list -t' | FileCheck %s --check-prefix=GENERIC
++
++# CHECK: powerpc-*-amigaos4
++# GENERIC: powerpc-*-*{{$}}
++
++--- !ELF
++FileHeader:
++  Class: ELFCLASS32
++  Data: ELFDATA2MSB
++  Type: ET_EXEC
++  Machine: EM_PPC
++Symbols:
++  - Name: '[[SYM=__amigaos4__]]'
++    Index: SHN_ABS
++    Value: 1
++    Binding: STB_GLOBAL

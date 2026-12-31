@@ -1,0 +1,70 @@
+--- a/clang/lib/Driver/ToolChains/AmigaOS4.cpp
++++ b/clang/lib/Driver/ToolChains/AmigaOS4.cpp
+@@ -17,6 +17,7 @@
+ #include "llvm/ADT/SmallString.h"
+ #include "llvm/Option/ArgList.h"
+ #include "llvm/Support/Path.h"
++#include "llvm/Support/VirtualFileSystem.h"
+ 
+ using namespace clang;
+ using namespace clang::driver;
+@@ -120,8 +121,8 @@
+     };
+ 
+     Args.AddAllArgs(CmdArgs, options::OPT_L);
+-    for (StringRef Dir : {"clib4/lib", "clib4/lib/gcc", "local/clib4/lib",
+-                          "local/common/lib"}) {
++    for (StringRef Dir : {"clib4/lib", "clib4/lib/gcc", "amigaos4/lib",
++                          "user/lib", "local/clib4/lib", "local/common/lib"}) {
+       SmallString<128> Path(Root);
+       llvm::sys::path::append(Path, Dir);
+       CmdArgs.push_back(Args.MakeArgString("-L" + Path));
+@@ -217,8 +218,15 @@
+     return getDriver().SysRoot;
+   SmallString<128> Root(getDriver().Dir);
+   llvm::sys::path::remove_filename(Root);
++  SmallString<128> SDKRoot(Root);
++  llvm::sys::path::append(SDKRoot, "sdk");
++  if (getVFS().exists(SDKRoot))
++    return std::string(SDKRoot);
++
+   llvm::sys::path::append(Root, "ppc-amigaos", "SDK");
+-  return std::string(Root);
++  if (getVFS().exists(Root))
++    return std::string(Root);
++  return std::string(SDKRoot);
+ }
+ 
+ void AmigaOS4::AddClangCXXStdlibIncludeArgs(const ArgList &Args,
+@@ -257,7 +265,8 @@
+ 
+   const std::string Root = computeSysRoot();
+   for (StringRef Dir :
+-       {"clib4/include", "local/clib4/include", "include/include_h",
++       {"clib4/include", "amigaos4/include",
++        "user/include", "local/clib4/include", "include/include_h",
+         "include/netinclude", "local/common/include"}) {
+     SmallString<128> Includes(Root);
+     llvm::sys::path::append(Includes, Dir);
+--- /dev/null
++++ b/clang/test/Driver/amigaos4-sdk-layout.c
+@@ -0,0 +1,19 @@
++// RUN: rm -rf %t
++// RUN: mkdir -p %t/bin %t/ppc-amigaos/SDK
++// RUN: %clang --target=powerpc-unknown-amigaos4 -ccc-install-dir %t/bin -### %s 2>&1 | FileCheck %s --check-prefix=LEGACY
++// RUN: mkdir -p %t/sdk
++// RUN: %clang --target=powerpc-unknown-amigaos4 -ccc-install-dir %t/bin -### %s 2>&1 | FileCheck %s --check-prefix=SDK
++// RUN: %clang --target=powerpc-unknown-amigaos4 -ccc-install-dir %t/bin --sysroot=%t/ppc-amigaos/SDK -### %s 2>&1 | FileCheck %s --check-prefix=LEGACY
++
++// SDK: "-internal-isystem" "{{.*}}/sdk/clib4/include"
++// SDK-SAME: "-internal-isystem" "{{.*}}/sdk/amigaos4/include"
++// SDK-NOT: /sdk/amigaos4/netinclude
++// SDK-SAME: "-internal-isystem" "{{.*}}/sdk/user/include"
++// SDK: "-L{{.*}}/sdk/clib4/lib"
++// SDK-SAME: "-L{{.*}}/sdk/amigaos4/lib"
++// SDK-SAME: "-L{{.*}}/sdk/user/lib"
++// SDK-SAME: "{{.*}}/sdk/clib4/lib/crtbegin.o"
++
++// LEGACY: "-internal-isystem" "{{.*}}/ppc-amigaos/SDK/clib4/include"
++// LEGACY-SAME: "-internal-isystem" "{{.*}}/ppc-amigaos/SDK/include/include_h"
++// LEGACY: "{{.*}}/ppc-amigaos/SDK/clib4/lib/crtbegin.o"

@@ -1,0 +1,412 @@
+--- a/clang/include/clang/Basic/Attr.td
++++ b/clang/include/clang/Basic/Attr.td
+@@ -3567,6 +3567,15 @@
+   let Documentation = [PreserveAllDocs];
+ }
+ 
++def TargetAmigaOS4 : TargetArch<["ppc"]> {
++  let OSes = ["AmigaOS4"];
++}
++
++def LinearVarargs : DeclOrTypeAttr, TargetSpecificAttr<TargetAmigaOS4> {
++  let Spellings = [GCC<"linearvarargs">];
++  let Documentation = [LinearVarargsDocs];
++}
++
+ def M68kRTD: DeclOrTypeAttr {
+   let Spellings = [Clang<"m68k_rtd">];
+   let Documentation = [M68kRTDDocs];
+--- a/clang/include/clang/Basic/AttrDocs.td
++++ b/clang/include/clang/Basic/AttrDocs.td
+@@ -3781,6 +3781,17 @@
+   }];
+ }
+ 
++def LinearVarargsDocs : Documentation {
++  let Category = DocCatCallingConvs;
++  let Content = [{
++On 32-bit AmigaOS 4 PowerPC, `linearvarargs` passes the unnamed arguments
++on the stack in argument order. Named arguments follow the usual C calling
++convention. Use the attribute on both the function and any function pointer
++used to call it. The function can read its arguments with ordinary
++`va_start` and `va_arg`.
++  }];
++}
++
+ def M68kRTDDocs : Documentation {
+   let Category = DocCatCallingConvs;
+   let Content = [{
+--- a/clang/include/clang/Basic/Specifiers.h
++++ b/clang/include/clang/Basic/Specifiers.h
+@@ -313,6 +313,7 @@
+     CC_RISCVVLSCall_16384, // __attribute__((riscv_vls_cc(16384)))
+     CC_RISCVVLSCall_32768, // __attribute__((riscv_vls_cc(32768)))
+     CC_RISCVVLSCall_65536, // __attribute__((riscv_vls_cc(65536)))
++    CC_PPCAmigaOS4LinearVarargs, // __attribute__((linearvarargs))
+   };
+ 
+   /// Checks whether the given calling convention supports variadic
+--- a/clang/lib/AST/ItaniumMangle.cpp
++++ b/clang/lib/AST/ItaniumMangle.cpp
+@@ -3544,6 +3544,7 @@
+   case CC_DeviceKernel:
+   case CC_PreserveMost:
+   case CC_PreserveAll:
++  case CC_PPCAmigaOS4LinearVarargs:
+   case CC_M68kRTD:
+   case CC_PreserveNone:
+   case CC_RISCVVectorCall:
+--- a/clang/lib/AST/MicrosoftMangle.cpp
++++ b/clang/lib/AST/MicrosoftMangle.cpp
+@@ -3388,6 +3388,8 @@
+     case CC_PreserveMost:
+       Out << 'U';
+       return;
++    case CC_PPCAmigaOS4LinearVarargs:
++      break;
+     case CC_PreserveNone:
+       Out << 'V';
+       return;
+--- a/clang/lib/AST/Type.cpp
++++ b/clang/lib/AST/Type.cpp
+@@ -3749,6 +3749,8 @@
+     return "preserve_all";
+   case CC_M68kRTD:
+     return "m68k_rtd";
++  case CC_PPCAmigaOS4LinearVarargs:
++    return "linearvarargs";
+   case CC_PreserveNone:
+     return "preserve_none";
+     // clang-format off
+@@ -4560,6 +4562,7 @@
+   case attr::PreserveMost:
+   case attr::PreserveAll:
+   case attr::M68kRTD:
++  case attr::LinearVarargs:
+   case attr::PreserveNone:
+   case attr::RISCVVectorCC:
+   case attr::RISCVVLSCC:
+--- a/clang/lib/AST/TypePrinter.cpp
++++ b/clang/lib/AST/TypePrinter.cpp
+@@ -1197,6 +1197,9 @@
+       break;
+     case CC_M68kRTD:
+       OS << " __attribute__((m68k_rtd))";
++      break;
++    case CC_PPCAmigaOS4LinearVarargs:
++      OS << " __attribute__((linearvarargs))";
+       break;
+     case CC_PreserveNone:
+       OS << " __attribute__((preserve_none))";
+@@ -2106,6 +2109,7 @@
+    OS << ')';
+    break;
+   }
++  case attr::LinearVarargs: OS << "linearvarargs"; break;
+   case attr::AArch64VectorPcs: OS << "aarch64_vector_pcs"; break;
+   case attr::AArch64SVEPcs: OS << "aarch64_sve_pcs"; break;
+   case attr::IntelOclBicc:
+--- a/clang/lib/Basic/Targets/PPC.h
++++ b/clang/lib/Basic/Targets/PPC.h
+@@ -452,6 +452,12 @@
+     TLSSupported = false;
+   }
+ 
++  CallingConvCheckResult checkCallingConvention(CallingConv CC) const override {
++    if (CC == CC_PPCAmigaOS4LinearVarargs)
++      return CCCR_OK;
++    return PPC32TargetInfo::checkCallingConvention(CC);
++  }
++
+   void getTargetDefines(const LangOptions &Opts,
+                         MacroBuilder &Builder) const override {
+     PPC32TargetInfo::getTargetDefines(Opts, Builder);
+--- a/clang/lib/CodeGen/CGCall.cpp
++++ b/clang/lib/CodeGen/CGCall.cpp
+@@ -103,6 +103,8 @@
+     return llvm::CallingConv::SwiftTail;
+   case CC_M68kRTD:
+     return llvm::CallingConv::M68k_RTD;
++  case CC_PPCAmigaOS4LinearVarargs:
++    return llvm::CallingConv::PPC_AmigaOS4_LinearVarargs;
+   case CC_PreserveNone:
+     return llvm::CallingConv::PreserveNone;
+     // clang-format off
+@@ -311,6 +313,8 @@
+   if (D->hasAttr<M68kRTDAttr>())
+     return CC_M68kRTD;
+ 
++  if (D->hasAttr<LinearVarargsAttr>())
++    return CC_PPCAmigaOS4LinearVarargs;
+   if (D->hasAttr<PreserveNoneAttr>())
+     return CC_PreserveNone;
+ 
+--- a/clang/lib/CodeGen/CGDebugInfo.cpp
++++ b/clang/lib/CodeGen/CGDebugInfo.cpp
+@@ -1830,6 +1830,8 @@
+     return llvm::dwarf::DW_CC_LLVM_PreserveAll;
+   case CC_X86RegCall:
+     return llvm::dwarf::DW_CC_LLVM_X86RegCall;
++  case CC_PPCAmigaOS4LinearVarargs:
++    return 0;
+   case CC_M68kRTD:
+     return llvm::dwarf::DW_CC_LLVM_M68kRTD;
+   case CC_PreserveNone:
+--- a/clang/lib/Sema/SemaDeclAttr.cpp
++++ b/clang/lib/Sema/SemaDeclAttr.cpp
+@@ -5619,6 +5619,9 @@
+   case ParsedAttr::AT_M68kRTD:
+     D->addAttr(::new (S.Context) M68kRTDAttr(S.Context, AL));
+     return;
++  case ParsedAttr::AT_LinearVarargs:
++    D->addAttr(::new (S.Context) LinearVarargsAttr(S.Context, AL));
++    return;
+   case ParsedAttr::AT_PreserveNone:
+     D->addAttr(::new (S.Context) PreserveNoneAttr(S.Context, AL));
+     return;
+@@ -5889,6 +5892,9 @@
+     break;
+   case ParsedAttr::AT_M68kRTD:
+     CC = CC_M68kRTD;
++    break;
++  case ParsedAttr::AT_LinearVarargs:
++    CC = CC_PPCAmigaOS4LinearVarargs;
+     break;
+   case ParsedAttr::AT_PreserveNone:
+     CC = CC_PreserveNone;
+@@ -8141,6 +8147,7 @@
+   case ParsedAttr::AT_AArch64VectorPcs:
+   case ParsedAttr::AT_AArch64SVEPcs:
+   case ParsedAttr::AT_M68kRTD:
++  case ParsedAttr::AT_LinearVarargs:
+   case ParsedAttr::AT_PreserveNone:
+   case ParsedAttr::AT_RISCVVectorCC:
+   case ParsedAttr::AT_RISCVVLSCC:
+--- a/clang/lib/Sema/SemaType.cpp
++++ b/clang/lib/Sema/SemaType.cpp
+@@ -141,6 +141,7 @@
+   case ParsedAttr::AT_PreserveMost:                                            \
+   case ParsedAttr::AT_PreserveAll:                                             \
+   case ParsedAttr::AT_M68kRTD:                                                 \
++  case ParsedAttr::AT_LinearVarargs:                                          \
+   case ParsedAttr::AT_PreserveNone:                                            \
+   case ParsedAttr::AT_RISCVVectorCC:                                           \
+   case ParsedAttr::AT_RISCVVLSCC
+@@ -7799,6 +7800,8 @@
+     return createSimpleAttr<PreserveAllAttr>(Ctx, Attr);
+   case ParsedAttr::AT_M68kRTD:
+     return createSimpleAttr<M68kRTDAttr>(Ctx, Attr);
++  case ParsedAttr::AT_LinearVarargs:
++    return createSimpleAttr<LinearVarargsAttr>(Ctx, Attr);
+   case ParsedAttr::AT_PreserveNone:
+     return createSimpleAttr<PreserveNoneAttr>(Ctx, Attr);
+   case ParsedAttr::AT_RISCVVectorCC:
+--- /dev/null
++++ b/clang/test/CodeGen/amigaos4-linearvarargs.c
+@@ -0,0 +1,38 @@
++// RUN: %clang_cc1 -triple powerpc-unknown-amigaos4 -verify -emit-llvm -o - %s | FileCheck %s
++// expected-no-diagnostics
++
++typedef int LinearFunction(int first, ...) __attribute__((linearvarargs));
++extern LinearFunction linear;
++extern int ordinary(int first, ...);
++
++int linear(int first, ...) {
++  __builtin_va_list args;
++  __builtin_va_start(args, first);
++  int result = first + __builtin_va_arg(args, int);
++  __builtin_va_end(args);
++  return result;
++}
++
++// CHECK-LABEL: define{{.*}} cc128 i32 @linear(
++// CHECK: call void @llvm.va_start
++
++int call_linear(void) {
++  return linear(1, 2, 3.25);
++}
++
++// CHECK-LABEL: define{{.*}} @call_linear(
++// CHECK: call cc128 i32 (i32, ...) @linear(i32 noundef 1, i32 noundef 2, double noundef 3.250000e+00)
++
++int call_indirect(LinearFunction *callback) {
++  return callback(1, 2, 3.25);
++}
++
++// CHECK-LABEL: define{{.*}} @call_indirect(
++// CHECK: call cc128 i32 (i32, ...) %{{.*}}(i32 noundef 1, i32 noundef 2, double noundef 3.250000e+00)
++
++int call_ordinary(void) {
++  return ordinary(1, 2, 3.25);
++}
++
++// CHECK-LABEL: define{{.*}} @call_ordinary(
++// CHECK: call i32 (i32, ...) @ordinary(i32 noundef 1, i32 noundef 2, double noundef 3.250000e+00)
+--- a/llvm/include/llvm/IR/CallingConv.h
++++ b/llvm/include/llvm/IR/CallingConv.h
+@@ -296,6 +296,9 @@
+     /// Calling convention used for CHERIoT for cross-library calls to a
+     /// stateless compartment.
+     CHERIoT_LibraryCall = 127,
++
++    /// AmigaOS 4 PowerPC C calling convention with stack-only unnamed arguments.
++    PPC_AmigaOS4_LinearVarargs = 128,
+ 
+     /// The highest possible ID. Must be some 2^k - 1.
+     MaxID = 1023
+--- a/llvm/lib/Target/PowerPC/PPCCallingConv.h
++++ b/llvm/lib/Target/PowerPC/PPCCallingConv.h
+@@ -40,6 +40,10 @@
+ bool CC_PPC32_SVR4_ByVal(unsigned ValNo, MVT ValVT, MVT LocVT,
+                          CCValAssign::LocInfo LocInfo, ISD::ArgFlagsTy ArgFlags,
+                          Type *OrigTy, CCState &State);
++bool CC_PPC32_AmigaOS4_LinearVarArg(unsigned ValNo, MVT ValVT, MVT LocVT,
++                                    CCValAssign::LocInfo LocInfo,
++                                    ISD::ArgFlagsTy ArgFlags, Type *OrigTy,
++                                    CCState &State);
+ bool CC_PPC32_SVR4_VarArg(unsigned ValNo, MVT ValVT, MVT LocVT,
+                           CCValAssign::LocInfo LocInfo,
+                           ISD::ArgFlagsTy ArgFlags, Type *OrigTy,
+--- a/llvm/lib/Target/PowerPC/PPCCallingConv.td
++++ b/llvm/lib/Target/PowerPC/PPCCallingConv.td
+@@ -246,6 +246,18 @@
+   CCIfType<[f128], CCIfSubtarget<"hasAltivec()", CCAssignToStack<16, 16>>>
+ ]>;
+ 
++// The unnamed part of a 32-bit AmigaOS 4 linearvariadic call never uses
++// argument registers. Stack alignment is the same as for SVR4 overflow args.
++let Entry = 1 in
++def CC_PPC32_AmigaOS4_LinearVarArg : CallingConv<[
++  CCIfType<[i1], CCPromoteToType<i32>>,
++  CCIfType<[i32], CCIfSplit<CCAssignToStack<4, 8>>>,
++  CCIfType<[i32, f32], CCAssignToStack<4, 4>>,
++  CCIfType<[f64], CCAssignToStack<8, 8>>,
++  CCIfType<[v16i8, v8i16, v4i32, v4f32, v2f64, v2i64, f128],
++           CCAssignToStack<16, 16>>
++]>;
++
+ // This calling convention puts vector arguments always on the stack. It is used
+ // to assign vector arguments which belong to the variable portion of the
+ // parameter list of a variable argument function.
+--- a/llvm/lib/Target/PowerPC/PPCISelLowering.cpp
++++ b/llvm/lib/Target/PowerPC/PPCISelLowering.cpp
+@@ -4360,6 +4360,17 @@
+   // If the function takes variable number of arguments, make a frame index for
+   // the start of the first vararg value... for expansion of llvm.va_start.
+   if (isVarArg) {
++    if (CallConv == CallingConv::PPC_AmigaOS4_LinearVarargs) {
++      // Mark both register banks exhausted so the ordinary SVR4 va_list
++      // reads from the parameter list directly.
++      FuncInfo->setVarArgsNumGPR(8);
++      FuncInfo->setVarArgsNumFPR(8);
++      int FirstVarArg = MFI.CreateFixedObject(4, CCInfo.getStackSize(), true);
++      FuncInfo->setVarArgsStackOffset(FirstVarArg);
++      FuncInfo->setVarArgsFrameIndex(FirstVarArg);
++      return Chain;
++    }
++
+     static const MCPhysReg GPArgRegs[] = {
+       PPC::R3, PPC::R4, PPC::R5, PPC::R6,
+       PPC::R7, PPC::R8, PPC::R9, PPC::R10,
+@@ -5976,10 +5987,11 @@
+   const CallingConv::ID CallConv = CFlags.CallConv;
+   const bool IsVarArg = CFlags.IsVarArg;
+   const bool IsTailCall = CFlags.IsTailCall;
+-
+-  assert((CallConv == CallingConv::C ||
+-          CallConv == CallingConv::Cold ||
+-          CallConv == CallingConv::Fast) && "Unknown calling convention!");
++  const bool IsLinear = CallConv == CallingConv::PPC_AmigaOS4_LinearVarargs;
++
++  assert((CallConv == CallingConv::C || CallConv == CallingConv::Cold ||
++          CallConv == CallingConv::Fast || IsLinear) &&
++         "Unknown calling convention!");
+ 
+   const Align PtrAlign(4);
+ 
+@@ -6020,6 +6032,10 @@
+       if (!ArgFlags.isVarArg()) {
+         Result = CC_PPC32_SVR4(i, ArgVT, ArgVT, CCValAssign::Full, ArgFlags,
+                                Outs[i].OrigTy, CCInfo);
++      } else if (IsLinear) {
++        Result = CC_PPC32_AmigaOS4_LinearVarArg(
++            i, ArgVT, ArgVT, CCValAssign::Full, ArgFlags, Outs[i].OrigTy,
++            CCInfo);
+       } else {
+         Result = CC_PPC32_SVR4_VarArg(i, ArgVT, ArgVT, CCValAssign::Full,
+                                       ArgFlags, Outs[i].OrigTy, CCInfo);
+@@ -6176,13 +6192,14 @@
+     InGlue = Chain.getValue(1);
+   }
+ 
+-  // Set CR bit 6 to true if this is a vararg call with floating args passed in
+-  // registers.
++  // Set CR bit 6 for variadic floating-point arguments passed in registers.
++  // The AmigaOS 4 linear convention sets it for every variadic call.
+   if (IsVarArg) {
+     SDVTList VTs = DAG.getVTList(MVT::Other, MVT::Glue);
+     SDValue Ops[] = { Chain, InGlue };
+ 
+-    Chain = DAG.getNode(seenFloatArg ? PPCISD::CR6SET : PPCISD::CR6UNSET, dl,
++    Chain = DAG.getNode((IsLinear || seenFloatArg) ? PPCISD::CR6SET : PPCISD::CR6UNSET,
++                        dl,
+                         VTs, ArrayRef(Ops, InGlue.getNode() ? 2 : 1));
+ 
+     InGlue = Chain.getValue(1);
+--- /dev/null
++++ b/llvm/test/CodeGen/PowerPC/amigaos4-linearvarargs.ll
+@@ -0,0 +1,54 @@
++; RUN: llc -mtriple=powerpc-unknown-amigaos4 -verify-machineinstrs < %s | FileCheck %s
++
++declare cc 128 i32 @linear(i32, ...)
++declare i32 @ordinary(i32, ...)
++
++define i32 @call_linear(i32 %fixed, i32 %value, double %real, i64 %wide,
++                        ptr %pointer, i32 %word) {
++; CHECK-LABEL: call_linear:
++; CHECK-DAG: stw 4, 8(1)
++; CHECK-DAG: stfd 1, 16(1)
++; CHECK-DAG: stw {{[0-9]+}}, 24(1)
++; CHECK-DAG: stw {{[0-9]+}}, 28(1)
++; CHECK-DAG: stw {{[0-9]+}}, 32(1)
++; CHECK-DAG: stw {{[0-9]+}}, 36(1)
++; CHECK-DAG: creqv 6, 6, 6
++; CHECK: bl linear
++  %result = call cc 128 i32 (i32, ...) @linear(i32 %fixed, i32 %value,
++                                               double %real, i64 %wide,
++                                               ptr %pointer, i32 %word)
++  ret i32 %result
++}
++
++define i32 @call_linear_int(i32 %fixed, i32 %value) {
++; CHECK-LABEL: call_linear_int:
++; CHECK-DAG: stw 4, 8(1)
++; CHECK-DAG: creqv 6, 6, 6
++; CHECK: bl linear
++  %result = call cc 128 i32 (i32, ...) @linear(i32 %fixed, i32 %value)
++  ret i32 %result
++}
++
++define i32 @call_ordinary_int(i32 %fixed, i32 %value) {
++; CHECK-LABEL: call_ordinary_int:
++; CHECK-NOT: stw 4, 8(1)
++; CHECK: crxor 6, 6, 6
++; CHECK: bl ordinary
++  %result = call i32 (i32, ...) @ordinary(i32 %fixed, i32 %value)
++  ret i32 %result
++}
++
++declare void @llvm.va_start(ptr)
++
++define cc 128 ptr @first_unnamed(i32 %fixed, ...) {
++; CHECK-LABEL: first_unnamed:
++; CHECK: stwu 1, -[[#FRAME:]](1)
++; CHECK: addi 3, 1, [[#FRAME+8]]
++; CHECK: li {{[0-9]+}}, 2056
++; CHECK: blr
++  %args = alloca { i8, i8, i16, ptr, ptr }, align 4
++  call void @llvm.va_start(ptr %args)
++  %field = getelementptr { i8, i8, i16, ptr, ptr }, ptr %args, i32 0, i32 3
++  %first = load ptr, ptr %field
++  ret ptr %first
++}

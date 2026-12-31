@@ -1,0 +1,139 @@
+--- a/clang/lib/Driver/ToolChains/CommonArgs.cpp
++++ b/clang/lib/Driver/ToolChains/CommonArgs.cpp
+@@ -2032,7 +2032,8 @@
+   const llvm::Triple &Triple = ToolChain.getTriple();
+ 
+   bool PIE = ToolChain.isPIEDefault(Args);
+-  bool PIC = PIE || ToolChain.isPICDefault();
++  bool PIC = PIE || ToolChain.isPICDefault() ||
++             (Triple.isOSAmigaOS4() && Args.hasArg(options::OPT_shared));
+   // The Darwin/MachO default to use PIC does not apply when using -static.
+   if (Triple.isOSBinFormatMachO() && Args.hasArg(options::OPT_static))
+     PIE = PIC = false;
+--- a/llvm/lib/Target/PowerPC/MCTargetDesc/PPCMCAsmInfo.cpp
++++ b/llvm/lib/Target/PowerPC/MCTargetDesc/PPCMCAsmInfo.cpp
+@@ -199,7 +199,7 @@
+   MinInstAlignment = 4;
+ 
+   // Exceptions handling
+-  ExceptionsType = ExceptionHandling::DwarfCFI;
++  ExceptionsType = T.getDefaultExceptionHandling();
+ 
+   ZeroDirective = "\t.space\t";
+   Data64bitsDirective = is64Bit ? "\t.quad\t" : nullptr;
+--- a/llvm/lib/Target/PowerPC/PPCAsmPrinter.cpp
++++ b/llvm/lib/Target/PowerPC/PPCAsmPrinter.cpp
+@@ -978,6 +978,33 @@
+     EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::BL).addExpr(OffsExpr));
+     return;
+   }
++  case PPC::EH_SjLj_PICAddress: {
++    MCRegister Address = MI->getOperand(0).getReg();
++    MCSymbol *Literal = OutContext.createTempSymbol();
++    MCSymbol *AfterLiteral = OutContext.createTempSymbol();
++    const MCExpr *PC = MCSymbolRefExpr::create(Literal, OutContext);
++    const MCExpr *Target =
++        MCSymbolRefExpr::create(MI->getOperand(1).getMCSymbol(), OutContext);
++    // The AmigaOS loader handles a word-sized PC-relative relocation but
++    // does not recognize R_PPC_REL16_HA/LO in retained relocation sections.
++    EmitToStreamer(
++        *OutStreamer,
++        MCInstBuilder(PPC::BCLalways)
++            .addExpr(MCSymbolRefExpr::create(AfterLiteral, OutContext)));
++    OutStreamer->emitLabel(Literal);
++    OutStreamer->emitValue(MCBinaryExpr::createSub(Target, PC, OutContext), 4);
++    OutStreamer->emitLabel(AfterLiteral);
++    EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::MFLR).addReg(Address));
++    EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::LWZ)
++                                     .addReg(PPC::R0)
++                                     .addImm(0)
++                                     .addReg(Address));
++    EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::ADD4)
++                                     .addReg(Address)
++                                     .addReg(Address)
++                                     .addReg(PPC::R0));
++    return;
++  }
+   case PPC::EH_SjLj_DispatchClobbers:
+     return;
+   case PPC::MovePCtoLR:
+--- a/llvm/lib/Target/PowerPC/PPCISelLowering.cpp
++++ b/llvm/lib/Target/PowerPC/PPCISelLowering.cpp
+@@ -13706,14 +13706,21 @@
+   Dispatch->setMachineBlockAddressTaken();
+ 
+   auto StoreAddress = [&](MCSymbol *Symbol, int Offset) {
+-    Register Hi = MRI.createVirtualRegister(&PPC::GPRCRegClass);
+-    MRI.constrainRegClass(Hi, &PPC::GPRC_NOR0RegClass);
+     Register Address = MRI.createVirtualRegister(&PPC::GPRCRegClass);
+-    BuildMI(*MBB, MI, DL, TII.get(PPC::LIS), Hi)
+-        .addSym(Symbol, PPCII::MO_HA);
+-    BuildMI(*MBB, MI, DL, TII.get(PPC::ADDI), Address)
+-        .addReg(Hi)
+-        .addSym(Symbol, PPCII::MO_LO);
++    Register Base = MRI.createVirtualRegister(&PPC::GPRC_NOR0RegClass);
++    if (MF.getTarget().isPositionIndependent()) {
++      BuildMI(*MBB, MI, DL, TII.get(PPC::EH_SjLj_PICAddress), Base)
++          .addSym(Symbol);
++      BuildMI(*MBB, MI, DL, TII.get(TargetOpcode::COPY), Address).addReg(Base);
++    } else {
++      Register Hi = MRI.createVirtualRegister(&PPC::GPRCRegClass);
++      BuildMI(*MBB, MI, DL, TII.get(PPC::LIS), Hi)
++          .addSym(Symbol, PPCII::MO_HA);
++      BuildMI(*MBB, MI, DL, TII.get(TargetOpcode::COPY), Base).addReg(Hi);
++      BuildMI(*MBB, MI, DL, TII.get(PPC::ADDI), Address)
++          .addReg(Base)
++          .addSym(Symbol, PPCII::MO_LO);
++    }
+     BuildMI(*MBB, MI, DL, TII.get(PPC::STW))
+         .addReg(Address)
+         .addImm(Offset)
+--- a/llvm/lib/Target/PowerPC/PPCInstrInfo.td
++++ b/llvm/lib/Target/PowerPC/PPCInstrInfo.td
+@@ -1934,6 +1934,10 @@
+ let hasSideEffects = 1 in {
+   def EH_SjLj_SetupDispatch : PPCCustomInserterPseudo<(outs), (ins),
+                              "#EH_SjLj_SetupDispatch", []>;
++  let Defs = [LR, R0], Size = 20 in
++  def EH_SjLj_PICAddress : PPCEmitTimePseudo<(outs gprc_nor0:$dst),
++                                            (ins i32imm:$symbol),
++                                            "#EH_SjLj_PICAddress", []>;
+   let Size = 0 in
+   def EH_SjLj_DispatchClobbers : PPCEmitTimePseudo<(outs), (ins),
+                                  "#EH_SjLj_DispatchClobbers", []>;
+--- a/llvm/lib/TargetParser/Triple.cpp
++++ b/llvm/lib/TargetParser/Triple.cpp
+@@ -2514,6 +2514,9 @@
+ }
+ 
+ ExceptionHandling Triple::getDefaultExceptionHandling() const {
++  if (isOSAmigaOS4() && getArch() == Triple::ppc)
++    return ExceptionHandling::SjLj;
++
+   if (isOSBinFormatCOFF()) {
+     if (getArch() == Triple::x86 &&
+         (isOSCygMing() || isWindowsItaniumEnvironment()))
+--- a/llvm/test/CodeGen/PowerPC/amigaos4-sjlj.ll
++++ b/llvm/test/CodeGen/PowerPC/amigaos4-sjlj.ll
+@@ -1,4 +1,7 @@
+-; RUN: llc -exception-model=sjlj -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -relocation-model=pic -verify-machineinstrs < %s | FileCheck %s --check-prefix=PIC
++; RUN: llc -relocation-model=pic -filetype=obj < %s -o %t
++; RUN: llvm-readobj -r %t | FileCheck %s --check-prefix=RELOC
+ 
+ target triple = "powerpc-unknown-amigaos4"
+ 
+@@ -28,3 +31,12 @@
+ ; CHECK-DAG:   cmplwi{{.*}}0
+ ; CHECK-DAG:   cmplwi{{.*}}1
+ ; CHECK:       GCC_except_table0:
++
++; PIC-LABEL: catch_all:
++; PIC:       .long GCC_except_table0-{{\.Ltmp[0-9]+}}
++; PIC:       bl _Unwind_SjLj_Register@PLT
++; PIC-COUNT-2: bl may_throw@PLT
++; PIC:       bl _Unwind_SjLj_Unregister@PLT
++; PIC:       GCC_except_table0:
++; RELOC:     R_PPC_REL32 .gcc_except_table
++; RELOC-NOT: R_PPC_REL16
