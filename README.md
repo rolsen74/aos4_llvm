@@ -50,6 +50,11 @@ cross_amigaos4/bin/clang --version
 cross_amigaos4/bin/ld.lld --version
 ```
 
+Use `aos4-clang`, `aos4-clang++`, and prefixed LLVM tools such as
+`aos4-llvm-ar` when both AmigaOS toolchains are on `PATH`. The Clang
+aliases default to `powerpc-unknown-amigaos4`. Run `make tool-aliases`
+to add these names to an existing installation.
+
 ## AmigaOS 4 SDK
 
 To compile and link AmigaOS 4 applications, provide a PowerPC AmigaOS 4

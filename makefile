@@ -105,7 +105,19 @@ $(TOUCHDIR)/build_llvm: configure
 	@rm -f "$@"
 	$(CMAKE) --build "$(LLVM_BUILD)" $(if $(JOBS),--parallel $(JOBS))
 	$(CMAKE) --install "$(LLVM_BUILD)"
+	$(MAKE) tool-aliases
 	@touch "$@"
+
+.PHONY: tool-aliases
+tool-aliases:
+	@set -e; \
+	bin="$(abspath $(CROSSDIR))/bin"; \
+	test -x "$$bin/clang"; \
+	install -m 755 "$(DATADIR)/tool-alias.sh" "$$bin/.aos4-tool"; \
+	for file in "$$bin"/clang* "$$bin"/llvm-* "$$bin"/ld* "$$bin"/lld* "$$bin"/llc "$$bin"/lli "$$bin"/opt; do \
+		[ -f "$$file" ] && [ -x "$$file" ] || continue; \
+		ln -sfn ".aos4-tool" "$$bin/aos4-$${file##*/}"; \
+	done
 
 .PHONY: do_build
 do_build: $(TOUCHDIR)/build_llvm
