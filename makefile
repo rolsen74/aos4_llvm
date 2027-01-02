@@ -32,13 +32,6 @@ JOBS				?=
 KEEP_TEMP			?= 0
 V				?= 0
 
-ifeq ($(V),1)
-LLVM_BUILD_COMMAND		= $(CMAKE) --build "$(LLVM_BUILD)" --verbose
-else
-MAKEFLAGS			+= --no-print-directory
-LLVM_BUILD_COMMAND		= @bash "$(DATADIR)/build-progress.sh" $(CMAKE) --build "$(LLVM_BUILD)"
-endif
-
 # AmigaOS 4 SDK
 AMIGAOS4_GCC				?= ppc-amigaos-gcc
 AMIGAOS4_GCC_PATH			= $(shell command -v "$(AMIGAOS4_GCC)")
@@ -106,17 +99,14 @@ configure: prepare
 		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
 		-DCMAKE_C_COMPILER="$(CLANG)" \
 		-DCMAKE_CXX_COMPILER="$(CLANGXX)" \
-		-DCMAKE_COLOR_MAKEFILE=OFF \
-		-DCMAKE_INSTALL_MESSAGE=$(if $(filter 1,$(V)),ALWAYS,NEVER) \
 		-DCMAKE_INSTALL_PREFIX="$(abspath $(CROSSDIR))"
 
 $(TOUCHDIR)/build_llvm: configure
 	@echo "Building Cross : LLVM $(LLVM_VERSION)"
 	@rm -f "$@"
-	$(LLVM_BUILD_COMMAND) $(if $(JOBS),--parallel $(JOBS))
-	@printf '  %-10s %s\n' Installing LLVM
-	$(if $(filter 1,$(V)),,@)$(CMAKE) --install "$(LLVM_BUILD)"
-	@$(MAKE) tool-aliases
+	$(CMAKE) --build "$(LLVM_BUILD)" $(if $(JOBS),--parallel $(JOBS)) $(if $(filter 1,$(V)),--verbose)
+	$(CMAKE) --install "$(LLVM_BUILD)"
+	$(MAKE) tool-aliases
 	@touch "$@"
 
 .PHONY: tool-aliases

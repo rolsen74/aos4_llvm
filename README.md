@@ -4,7 +4,7 @@ This toolchain builds Clang, LLD, and LLVM tools for PowerPC AmigaOS 4. AmigaOS 
 
 ## Build
 
-On Linux, install GNU Make, CMake, Clang (`clang` and `clang++`), Python 3, Bash, awk, wget, tar with xz support, patch, and sha256sum. Rust may also need curl to download its bootstrap compiler. Put an AmigaOS 4 GCC toolchain such as [aos4_gcc](https://github.com/rolsen74/aos4_gcc), with clib4 support, on `PATH` for SDK staging.
+On Linux, install GNU Make, CMake, Clang (`clang` and `clang++`), Python 3, wget, tar with xz support, patch, and sha256sum. Rust may also need curl to download its bootstrap compiler. Put an AmigaOS 4 GCC toolchain such as [aos4_gcc](https://github.com/rolsen74/aos4_gcc), with clib4 support, on `PATH` for SDK staging.
 
 ```sh
 make JOBS=4
