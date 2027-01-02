@@ -21,7 +21,7 @@
 +      : PPC32TargetInfo(Triple, Opts) {
 +    SizeType = UnsignedInt;
 +    PtrDiffType = IntPtrType = SigAtomicType = SignedInt;
-+    WCharType = SignedLong;
++    WCharType = SignedInt;
 +    WIntType = UnsignedInt;
 +    LongDoubleWidth = LongDoubleAlign = 64;
 +    LongDoubleFormat = &llvm::APFloat::IEEEdouble();
@@ -347,7 +347,7 @@
 +// CHECK-DAG: #define __SIZEOF_LONG_DOUBLE__ 8
 +// CHECK-DAG: #define __SIZEOF_POINTER__ 4
 +// CHECK-DAG: #define __SIZE_TYPE__ unsigned int
-+// CHECK-DAG: #define __WCHAR_TYPE__ long int
++// CHECK-DAG: #define __WCHAR_TYPE__ int
 +// CHECK-DAG: #define __amigaos4__ 1
 --- a/llvm/include/llvm/TargetParser/Triple.h
 +++ b/llvm/include/llvm/TargetParser/Triple.h
